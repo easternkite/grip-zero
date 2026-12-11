@@ -96,6 +96,8 @@ struct HudText;
 struct BannerText;
 #[derive(Component)]
 struct MainCamera;
+#[derive(Component)]
+struct CarBody;
 
 fn main() {
     App::new()
@@ -111,7 +113,7 @@ fn main() {
         .insert_resource(GlobalAmbientLight { color: Color::srgb(0.75, 0.82, 0.95), brightness: 420.0, ..default() })
         .insert_resource(Game::new(0))
         .add_systems(Startup, setup)
-        .add_systems(Update, (input_and_physics, sync_car, chase_camera, update_hud, restart_keys).chain())
+        .add_systems(Update, (input_and_physics, sync_car, chase_camera, sync_car_visibility, update_hud, restart_keys).chain())
         .run();
 }
 
@@ -267,6 +269,7 @@ fn setup(
                     tilt.spawn((
                         WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset("models/car_concept.glb"))),
                         Transform::from_rotation(Quat::from_rotation_y(CAR_MODEL_YAW)),
+                        CarBody,
                     ));
                 });
         });
@@ -405,13 +408,12 @@ fn chase_camera(game: Res<Game>, mut cams: Query<&mut Transform, With<MainCamera
         // Camera follows the travel direction smoothly so slides remain readable.
         (car - fwd * 9.0 + Vec3::Y * 3.4, car + fwd * 6.0 + Vec3::Y * 0.8)
     } else {
-        {
-            let left = Vec3::new(-v.heading.sin(), 0.0, -v.heading.cos()) * -1.0;
-            let _ = left;
-            // Driver eye point: slightly left of centre, above the seat, looking where the nose points.
-            let side = Vec3::new(v.heading.sin(), 0.0, v.heading.cos());
-            (car + fwd * 0.3 + side * 0.0 + Vec3::Y * 1.15, car + fwd * 30.0 + Vec3::Y * 1.05)
-        }
+        // Driver eye point (0.55 m ahead of the car centre, 1.10 m up) looking
+        // 22 m down the road at road level, so the road fills the lower frame
+        // and the horizon sits just above centre. The car body is hidden in
+        // first person (see sync_car_visibility) so the windshield / interior
+        // cannot block the view.
+        (car + fwd * 0.55 + Vec3::Y * 1.10, car + fwd * 22.0)
     };
     if game.chase_cam {
         let k = (time.delta_secs() * 8.0).min(1.0);
@@ -421,6 +423,12 @@ fn chase_camera(game: Res<Game>, mut cams: Query<&mut Transform, With<MainCamera
         cam.translation = pos;
     }
     cam.look_at(look, Vec3::Y);
+}
+
+fn sync_car_visibility(game: Res<Game>, mut bodies: Query<&mut Visibility, With<CarBody>>) {
+    for mut vis in &mut bodies {
+        *vis = if game.chase_cam { Visibility::Inherited } else { Visibility::Hidden };
+    }
 }
 
 fn update_hud(
