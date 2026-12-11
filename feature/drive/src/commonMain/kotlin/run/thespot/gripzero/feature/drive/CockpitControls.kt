@@ -6,9 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -16,8 +14,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -56,21 +56,26 @@ fun SteeringWheelControl(
     val spacing = theme.spacing
     val shapes = theme.shapes
 
-    val counterCueText = when {
-        handlingState == HandlingState.OVERSTEER && slipAngleDeg < -4f -> "◀ 카운터"
-        handlingState == HandlingState.OVERSTEER && slipAngleDeg > 4f -> "카운터 ▶"
+    val counterDir = when {
+        handlingState == HandlingState.OVERSTEER && slipAngleDeg < -4f -> -1
+        handlingState == HandlingState.OVERSTEER && slipAngleDeg > 4f -> 1
+        else -> 0
+    }
+    val counterCueText = when (counterDir) {
+        -1 -> "◀ 카운터"
+        1 -> "카운터 ▶"
         else -> null
     }
 
     WeftSurface(
-        color = colors.surface.copy(alpha = 0.88f),
+        color = colors.surface.copy(alpha = 0.68f),
         shape = shapes.large,
         modifier = modifier,
     ) {
         Column(
-            modifier = Modifier.padding(spacing.sm),
+            modifier = Modifier.padding(horizontal = spacing.sm, vertical = spacing.xs),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(spacing.xs),
+            verticalArrangement = Arrangement.spacedBy(spacing.xxs),
         ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(spacing.xs),
@@ -79,7 +84,7 @@ fun SteeringWheelControl(
                 WeftText(
                     text = "${steerDeg.roundToInt()}°",
                     role = WeftTextRole.Amount,
-                    color = if (counterCueText != null) colors.error else colors.onSurface,
+                    color = if (counterDir != 0) colors.error else colors.onSurface,
                 )
                 if (counterCueText != null) {
                     WeftText(
@@ -92,7 +97,7 @@ fun SteeringWheelControl(
 
             Box(
                 modifier = Modifier
-                    .size(118.dp)
+                    .size(116.dp)
                     .pointerInput(Unit) {
                         awaitPointerEventScope {
                             while (true) {
@@ -113,45 +118,82 @@ fun SteeringWheelControl(
                 contentAlignment = Alignment.Center,
             ) {
                 val wheelAngleRad = steerNormalized * (120f * PI / 180.0).toFloat()
-                val rimColor = colors.onSurface
-                val spokeColor = colors.onSurfaceVariant
                 val markerColor = if (handlingState.isHazard) colors.error else colors.primary
-                val bgRing = colors.surfaceVariant
+                val outerRimColor = colors.onBackground
+                val innerRimShade = colors.surfaceVariant
+                val spokeMetallic = colors.onSurfaceVariant
+                val hazardColor = colors.error
 
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val radius = size.minDimension * 0.41f
+                    val radius = size.minDimension * 0.40f
                     val center = Offset(size.width * 0.5f, size.height * 0.5f)
-                    val strokeW = radius * 0.19f
+                    val strokeW = radius * 0.21f
 
-                    // Subtle backdrop disc.
-                    drawCircle(color = bgRing.copy(alpha = 0.65f), radius = radius + strokeW * 0.4f, center = center)
+                    // Counter-steer guiding arc outside rim when oversteering.
+                    if (counterDir != 0) {
+                        val arcStart = if (counterDir < 0) 140f else -40f
+                        drawArc(
+                            color = hazardColor.copy(alpha = 0.85f),
+                            startAngle = arcStart,
+                            sweepAngle = 80f,
+                            useCenter = false,
+                            topLeft = Offset(center.x - radius - strokeW * 0.9f, center.y - radius - strokeW * 0.9f),
+                            size = Size((radius + strokeW * 0.9f) * 2f, (radius + strokeW * 0.9f) * 2f),
+                            style = Stroke(width = strokeW * 0.35f, cap = StrokeCap.Round),
+                        )
+                    }
 
-                    // Outer steering wheel rim.
+                    // Backdrop dish.
                     drawCircle(
-                        color = rimColor,
+                        color = innerRimShade.copy(alpha = 0.55f),
+                        radius = radius + strokeW * 0.35f,
+                        center = center,
+                    )
+
+                    // Outer dark leather wheel rim + inner brushed highlight.
+                    drawCircle(
+                        color = outerRimColor.copy(alpha = 0.22f),
                         radius = radius,
                         center = center,
                         style = Stroke(width = strokeW),
                     )
+                    drawCircle(
+                        color = outerRimColor.copy(alpha = 0.85f),
+                        radius = radius,
+                        center = center,
+                        style = Stroke(width = strokeW * 0.72f),
+                    )
 
-                    // Three spokes rotated by wheelAngleRad.
-                    val spokeAngles = listOf(0f, 2.2f, -2.2f)
+                    // 3 motorsport spokes rotated by wheelAngleRad.
+                    val spokeAngles = listOf(0f, 2.05f, -2.05f)
                     for (baseAngle in spokeAngles) {
                         val a = baseAngle + wheelAngleRad - (PI / 2.0).toFloat()
                         val end = Offset(
-                            x = center.x + cos(a) * (radius - strokeW * 0.2f),
-                            y = center.y + sin(a) * (radius - strokeW * 0.2f),
+                            x = center.x + cos(a) * (radius - strokeW * 0.18f),
+                            y = center.y + sin(a) * (radius - strokeW * 0.18f),
                         )
                         drawLine(
-                            color = if (baseAngle == 0f) markerColor else spokeColor,
+                            color = spokeMetallic.copy(alpha = 0.88f),
                             start = center,
                             end = end,
-                            strokeWidth = strokeW * 0.68f,
+                            strokeWidth = strokeW * 0.62f,
                             cap = StrokeCap.Round,
                         )
                     }
 
-                    // Top 12-o'clock center marker stripe on the rim.
+                    // Sculpted 9 & 3 o'clock thumb grip bolsters.
+                    for (gripAngle in listOf(0f, PI.toFloat())) {
+                        val a = gripAngle + wheelAngleRad
+                        val gx = center.x + cos(a) * radius
+                        val gy = center.y + sin(a) * radius
+                        drawCircle(
+                            color = outerRimColor,
+                            radius = strokeW * 0.52f,
+                            center = Offset(gx, gy),
+                        )
+                    }
+
+                    // 12-o'clock glowing top alignment stripe.
                     val topAngle = wheelAngleRad - (PI / 2.0).toFloat()
                     val markerInner = Offset(
                         x = center.x + cos(topAngle) * (radius - strokeW * 0.52f),
@@ -169,13 +211,20 @@ fun SteeringWheelControl(
                         cap = StrokeCap.Butt,
                     )
 
-                    // Center horn hub.
-                    drawCircle(color = markerColor, radius = radius * 0.22f, center = center)
+                    // Center hub cap + 4 micro hex bolts.
+                    drawCircle(color = innerRimShade, radius = radius * 0.28f, center = center)
+                    drawCircle(color = markerColor, radius = radius * 0.17f, center = center)
+                    for (b in 0 until 4) {
+                        val ba = wheelAngleRad + b * (PI.toFloat() * 0.5f) + 0.4f
+                        val bx = center.x + cos(ba) * (radius * 0.22f)
+                        val by = center.y + sin(ba) * (radius * 0.22f)
+                        drawCircle(color = outerRimColor.copy(alpha = 0.6f), radius = 1.6f, center = Offset(bx, by))
+                    }
                 }
             }
 
             WeftText(
-                text = "스티어링 휠 (좌/우 드래그)",
+                text = "스티어링 휠",
                 role = WeftTextRole.Caption,
                 color = colors.onSurfaceVariant,
             )
@@ -201,12 +250,12 @@ fun TransmissionConsole(
     val shapes = theme.shapes
 
     WeftSurface(
-        color = colors.surface.copy(alpha = 0.88f),
+        color = colors.surface.copy(alpha = 0.70f),
         shape = shapes.large,
         modifier = modifier,
     ) {
         Column(
-            modifier = Modifier.padding(spacing.sm),
+            modifier = Modifier.padding(horizontal = spacing.sm, vertical = spacing.xs),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(spacing.xs),
         ) {
@@ -227,6 +276,34 @@ fun TransmissionConsole(
                 )
             }
 
+            // 8-LED RPM shift light bar.
+            val rpmNorm = ((rpm - 900f) / 6300f).coerceIn(0f, 1f)
+            val ledOff = colors.surfaceVariant
+            val ledCyan = colors.primary
+            val ledGreen = colors.success
+            val ledRed = colors.error
+            Canvas(modifier = Modifier.width(122.dp).height(8.dp)) {
+                val leds = 8
+                val gap = 3.5f
+                val ledW = (size.width - gap * (leds - 1)) / leds
+                val activeCount = (rpmNorm * leds).roundToInt()
+                for (idx in 0 until leds) {
+                    val lit = idx < activeCount
+                    val col = when {
+                        !lit -> ledOff
+                        idx >= 6 -> ledRed
+                        idx >= 3 -> ledGreen
+                        else -> ledCyan
+                    }
+                    drawRoundRect(
+                        color = col,
+                        topLeft = Offset(idx * (ledW + gap), 0f),
+                        size = Size(ledW, size.height),
+                        cornerRadius = CornerRadius(2f, 2f),
+                    )
+                }
+            }
+
             // Live Gear + RPM readout.
             Row(
                 horizontalArrangement = Arrangement.spacedBy(spacing.sm),
@@ -237,23 +314,14 @@ fun TransmissionConsole(
                     role = WeftTextRole.Headline,
                     color = if (selector == GearPosition.N) colors.success else colors.primary,
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(spacing.xxs)) {
-                    val rpmNorm = ((rpm - 800f) / 6400f).coerceIn(0f, 1f)
-                    val rpmBarColor = if (rpm > 6000f) colors.error else colors.primary
-                    val rpmTrackColor = colors.surfaceVariant
-                    Canvas(modifier = Modifier.width(64.dp).height(8.dp)) {
-                        drawRect(color = rpmTrackColor)
-                        drawRect(color = rpmBarColor, size = Size(size.width * rpmNorm, size.height))
-                    }
-                    WeftText(
-                        text = "${rpm.roundToInt()} RPM",
-                        role = WeftTextRole.Caption,
-                        color = colors.onSurfaceVariant,
-                    )
-                }
+                WeftText(
+                    text = "${rpm.roundToInt()} RPM",
+                    role = WeftTextRole.Amount,
+                    color = colors.onSurfaceVariant,
+                )
             }
 
-            // Shifter controls.
+            // Shifter paddles / gates.
             Row(
                 horizontalArrangement = Arrangement.spacedBy(spacing.xs),
                 verticalAlignment = Alignment.CenterVertically,
@@ -279,7 +347,6 @@ fun TransmissionConsole(
                         }
                     }
                 } else {
-                    // Manual: [-] downshift (engine brake), [N] neutral, [+] upshift.
                     WeftSurface(
                         color = colors.secondary,
                         shape = shapes.medium,
@@ -339,7 +406,7 @@ private fun GearModeButton(
             text = label,
             role = WeftTextRole.Caption,
             color = if (selected) theme.colors.onPrimary else theme.colors.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = theme.spacing.sm, vertical = theme.spacing.xs),
+            modifier = Modifier.padding(horizontal = theme.spacing.sm, vertical = theme.spacing.xxs),
         )
     }
 }
@@ -360,7 +427,7 @@ fun PedalRack(
     val shapes = theme.shapes
 
     WeftSurface(
-        color = colors.surface.copy(alpha = 0.88f),
+        color = colors.surface.copy(alpha = 0.68f),
         shape = shapes.large,
         modifier = modifier,
     ) {
@@ -374,16 +441,18 @@ fun PedalRack(
                 pressure = brakePressure,
                 activeColor = colors.error,
                 warning = wheelLocked,
+                isBrake = true,
                 onPressureChange = onBrakeChange,
-                modifier = Modifier.width(66.dp).height(132.dp),
+                modifier = Modifier.width(68.dp).height(118.dp),
             )
             PedalPad(
                 label = if (wheelSpinning) "SPIN!" else "악셀",
                 pressure = throttlePressure,
                 activeColor = colors.success,
                 warning = wheelSpinning,
+                isBrake = false,
                 onPressureChange = onThrottleChange,
-                modifier = Modifier.width(66.dp).height(146.dp),
+                modifier = Modifier.width(60.dp).height(136.dp),
             )
         }
     }
@@ -395,6 +464,7 @@ private fun PedalPad(
     pressure: Float,
     activeColor: Color,
     warning: Boolean,
+    isBrake: Boolean,
     onPressureChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -403,7 +473,7 @@ private fun PedalPad(
     val shapes = theme.shapes
 
     WeftSurface(
-        color = if (warning) colors.error.copy(alpha = 0.35f) else colors.surfaceVariant,
+        color = if (warning) colors.error.copy(alpha = 0.40f) else colors.surfaceVariant.copy(alpha = 0.85f),
         shape = shapes.medium,
         modifier = modifier.pointerInput(Unit) {
             awaitPointerEventScope {
@@ -412,7 +482,6 @@ private fun PedalPad(
                     val active = event.changes.firstOrNull { it.pressed }
                     if (active != null) {
                         active.consume()
-                        // Top of pedal = 0.35, bottom of pedal = 1.0 for progressive control.
                         val normY = (active.position.y / size.height.toFloat()).coerceIn(0f, 1f)
                         val level = (0.35f + normY * 0.65f).coerceIn(0f, 1f)
                         onPressureChange(level)
@@ -424,9 +493,18 @@ private fun PedalPad(
         },
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Vertical fill bar showing live pedal force.
             val fillFrac = pressure.coerceIn(0f, 1f)
+            val outlineColor = colors.outline
+            val plateTint = colors.onSurfaceVariant
             Canvas(modifier = Modifier.fillMaxSize()) {
+                // Brushed metal racing pedal sheen.
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(plateTint.copy(alpha = 0.16f), Color.Transparent),
+                    ),
+                )
+
+                // Active pressure fill + glowing edge.
                 if (fillFrac > 0.01f) {
                     val h = size.height * fillFrac
                     drawRect(
@@ -434,17 +512,39 @@ private fun PedalPad(
                         topLeft = Offset(0f, size.height - h),
                         size = Size(size.width, h),
                     )
-                }
-                // Tread grooves.
-                val grooveColor = colors.outline
-                for (row in 1..4) {
-                    val y = size.height * row / 5.5f
                     drawLine(
-                        color = grooveColor,
-                        start = Offset(size.width * 0.18f, y),
-                        end = Offset(size.width * 0.82f, y),
-                        strokeWidth = 2f,
+                        color = activeColor,
+                        start = Offset(0f, size.height - h),
+                        end = Offset(size.width, size.height - h),
+                        strokeWidth = 3f,
                     )
+                }
+
+                // Racing pedal holes (throttle) or horizontal grip ribs (brake).
+                if (isBrake) {
+                    for (row in 1..4) {
+                        val y = size.height * row / 6.0f
+                        drawRoundRect(
+                            color = outlineColor,
+                            topLeft = Offset(size.width * 0.16f, y),
+                            size = Size(size.width * 0.68f, 4f),
+                            cornerRadius = CornerRadius(2f, 2f),
+                        )
+                    }
+                } else {
+                    for (row in 1..3) {
+                        val y = size.height * row / 4.8f
+                        drawCircle(
+                            color = outlineColor,
+                            radius = 5.5f,
+                            center = Offset(size.width * 0.35f, y),
+                        )
+                        drawCircle(
+                            color = outlineColor,
+                            radius = 5.5f,
+                            center = Offset(size.width * 0.65f, y),
+                        )
+                    }
                 }
             }
             WeftText(
@@ -453,7 +553,7 @@ private fun PedalPad(
                 color = if (warning || fillFrac > 0.4f) colors.onPrimary else colors.onSurface,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = theme.spacing.sm),
+                    .padding(bottom = theme.spacing.xs),
             )
         }
     }
@@ -484,7 +584,7 @@ private fun TransmissionConsolePreview() {
                 mode = TransmissionMode.MANUAL,
                 selector = GearPosition.M2,
                 gearLabel = "M2",
-                rpm = 4250f,
+                rpm = 4850f,
                 onModeChange = {},
                 onSelectGear = {},
                 onShiftUp = {},
@@ -531,8 +631,9 @@ private fun PedalPadPreview() {
                 pressure = 0.6f,
                 activeColor = LocalWeftTheme.current.colors.error,
                 warning = false,
+                isBrake = true,
                 onPressureChange = {},
-                modifier = Modifier.width(66.dp).height(120.dp),
+                modifier = Modifier.width(68.dp).height(118.dp),
             )
         }
     }

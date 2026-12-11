@@ -414,7 +414,7 @@ fun DrivingHudOverlay(
 
                 // Speed & Timer Center Pill.
                 WeftSurface(
-                    color = colors.surface.copy(alpha = 0.88f),
+                    color = colors.surface.copy(alpha = 0.72f),
                     shape = shapes.large,
                 ) {
                     Row(
@@ -458,7 +458,7 @@ fun DrivingHudOverlay(
 
             // Progress bar & Front/Rear grip indicator + Handling State Pill.
             WeftSurface(
-                color = colors.surface.copy(alpha = 0.82f),
+                color = colors.surface.copy(alpha = 0.66f),
                 shape = shapes.medium,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -468,7 +468,7 @@ fun DrivingHudOverlay(
                 ) {
                     val trackColor = colors.surfaceVariant
                     val progressColor = colors.success
-                    Canvas(modifier = Modifier.fillMaxWidth().height(5.dp)) {
+                    Canvas(modifier = Modifier.fillMaxWidth().height(4.dp)) {
                         drawRect(color = trackColor)
                         drawRect(
                             color = progressColor,
@@ -504,9 +504,9 @@ fun DrivingHudOverlay(
             if (hud.coachingTipKo.isNotBlank()) {
                 WeftSurface(
                     color = if (hud.handlingState.isHazard) {
-                        colors.error.copy(alpha = 0.90f)
+                        colors.error.copy(alpha = 0.85f)
                     } else {
-                        colors.surface.copy(alpha = 0.78f)
+                        colors.surface.copy(alpha = 0.62f)
                     },
                     shape = shapes.medium,
                     modifier = Modifier.fillMaxWidth(),
@@ -516,7 +516,7 @@ fun DrivingHudOverlay(
                         role = WeftTextRole.Caption,
                         color = if (hud.handlingState.isHazard) colors.onError else colors.onSurface,
                         modifier = Modifier.padding(horizontal = spacing.md, vertical = spacing.xs),
-                        maxLines = 2,
+                        maxLines = 1,
                     )
                 }
             }
