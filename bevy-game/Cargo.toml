@@ -1,0 +1,23 @@
+[package]
+name = "grip_zero_bevy"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "GRIP ZERO Bevy runtime: PBR 3D scene + 4-wheel vehicle dynamics (desktop host)"
+
+[lib]
+name = "grip_zero_physics"
+path = "src/physics.rs"
+
+[[bin]]
+name = "grip_zero_bevy"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { version = "0.20.1", features = ["jpeg"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
