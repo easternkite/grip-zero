@@ -3,6 +3,8 @@
 #[path = "physics.rs"]
 mod physics;
 
+mod environment;
+
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::{
@@ -120,7 +122,7 @@ fn main() {
             ..default()
         }))
         .insert_resource(ClearColor(Color::srgb(0.55, 0.65, 0.78)))
-        .insert_resource(GlobalAmbientLight { color: Color::srgb(0.75, 0.82, 0.95), brightness: 220.0, ..default() })
+        .insert_resource(GlobalAmbientLight { color: Color::srgb(0.75, 0.82, 0.95), brightness: 650.0, ..default() })
         .insert_resource(DirectionalLightShadowMap {
             size: if cfg!(target_arch = "wasm32") { 2048 } else { 4096 },
         })
@@ -129,45 +131,6 @@ fn main() {
         .add_systems(Startup, setup)
         .add_systems(Update, (style_car_materials, touch_input, input_and_physics, sync_car, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys).chain())
         .run();
-}
-
-fn tiled(images: &AssetServer, path: &'static str, srgb: bool) -> Handle<Image> {
-    use bevy::image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
-    images.load_builder().with_settings(move |s: &mut ImageLoaderSettings| {
-        s.is_srgb = srgb;
-        s.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-            address_mode_u: ImageAddressMode::Repeat,
-            address_mode_v: ImageAddressMode::Repeat,
-            address_mode_w: ImageAddressMode::Repeat,
-            ..default()
-        });
-    }).load(path)
-}
-
-fn pbr(
-    assets: &AssetServer,
-    name: &'static str,
-    tile_u: f32,
-    tile_v: f32,
-    roughness: f32,
-) -> StandardMaterial {
-    StandardMaterial {
-        base_color_texture: Some(tiled(assets, leak(format!("textures/{name}_diff.jpg")), true)),
-        normal_map_texture: Some(tiled(assets, leak(format!("textures/{name}_nor_gl.jpg")), false)),
-        metallic_roughness_texture: Some(tiled(
-            assets,
-            leak(format!("textures/{name}_rough.jpg")),
-            false,
-        )),
-        perceptual_roughness: roughness,
-        metallic: 0.0,
-        uv_transform: bevy::math::Affine2::from_scale(Vec2::new(tile_u, tile_v)),
-        ..default()
-    }
-}
-
-fn leak(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
 }
 
 fn world(x: f32, y: f32) -> Vec3 {
@@ -181,72 +144,19 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
     game: Res<Game>,
 ) {
-    // Road sections (each a textured quad lying along +X).
-    let sections = [
-        (0.0, 250.0, "asphalt_01", 0.55),
-        (250.0, 600.0, "asphalt_snow", 0.07),
-        (600.0, 900.0, "snow_02", 0.85),
-        (900.0, 1100.0, "asphalt_01", 0.9),
-        (1100.0, 1200.0, "asphalt_snow", 0.07),
-        (1200.0, ROAD_LENGTH + 100.0, "asphalt_01", 0.9),
-    ];
-    for (start, end, tex, rough) in sections {
-        let len = end - start;
-        let mesh = Plane3d::default().mesh().size(len, ROAD_HALF_WIDTH * 2.0).build();
-        let mat = pbr(&assets, tex, len / 6.0, 2.0, rough);
-        commands.spawn((
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(materials.add(mat)),
-            Transform::from_xyz((start + end) * 0.5, 0.0, 0.0),
-        ));
-    }
-
-    // Snow field on both sides.
-    let field = Plane3d::default().mesh().size(ROAD_LENGTH + 600.0, 400.0).build();
-    commands.spawn((
-        Mesh3d(meshes.add(field)),
-        MeshMaterial3d(materials.add(pbr(&assets, "snow_02", 260.0, 80.0, 0.95))),
-        Transform::from_xyz(ROAD_LENGTH * 0.5, -0.05, 0.0),
-    ));
-
-    // Guardrails + lamp posts.
-    let rail_mesh = meshes.add(Cuboid::new(ROAD_LENGTH + 100.0, 0.45, 0.12));
-    let rail_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.72, 0.74, 0.78),
-        metallic: 0.9,
-        perceptual_roughness: 0.32,
-        ..default()
-    });
-    for side in [-1.0, 1.0] {
-        commands.spawn((
-            Mesh3d(rail_mesh.clone()),
-            MeshMaterial3d(rail_mat.clone()),
-            Transform::from_xyz(ROAD_LENGTH * 0.5, 0.7, side * (ROAD_HALF_WIDTH + 0.15)),
-        ));
-    }
-    let post_mesh = meshes.add(Cuboid::new(0.14, 1.1, 0.14));
-    let lamp_mesh = meshes.add(Cuboid::new(0.5, 0.18, 0.5));
-    let lamp_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        emissive: LinearRgba::rgb(5_000.0, 4_400.0, 3_000.0),
-        ..default()
-    });
-    let mut x = 0.0;
-    while x < ROAD_LENGTH + 80.0 {
-        for side in [-1.0, 1.0] {
-            commands.spawn((
-                Mesh3d(post_mesh.clone()),
-                MeshMaterial3d(rail_mat.clone()),
-                Transform::from_xyz(x, 0.55, side * (ROAD_HALF_WIDTH + 0.15)),
-            ));
-        }
-        commands.spawn((
-            Mesh3d(lamp_mesh.clone()),
-            MeshMaterial3d(lamp_mat.clone()),
-            Transform::from_xyz(x, 6.5, ROAD_HALF_WIDTH + 0.6),
-        ));
-        x += 24.0;
-    }
+    // Dressed environment: road ribbons, markings, guardrails,
+    // streetlights, signs, pines, buildings and mountain backdrop, all
+    // placed in centerline coordinates (see environment.rs).
+    environment::spawn_environment(
+        &mut commands,
+        &assets,
+        &mut meshes,
+        &mut materials,
+        &environment::EnvironmentConfig {
+            road_length: ROAD_LENGTH,
+            road_half_width: ROAD_HALF_WIDTH,
+        },
+    );
 
     // Traffic cones.
     let cone_mesh = meshes.add(Cone { radius: 0.35, height: 0.9 }.mesh().resolution(24));
@@ -340,7 +250,7 @@ fn setup(
         EnvironmentMapLight {
             diffuse_map: sky_diffuse,
             specular_map: sky_specular,
-            intensity: 1_200.0,
+            intensity: 1_700.0,
             ..default()
         },
         Transform::from_xyz(-10.0, 4.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -348,8 +258,8 @@ fn setup(
             // Bevy applies exposure inside the PBR shader before fog, so
             // the fog colour is in exposed radiance units matching the
             // HDRI horizon, not cd/m^2.
-            color: Color::linear_rgb(0.18, 0.23, 0.32),
-            falloff: FogFalloff::Exponential { density: 0.0012 },
+            color: Color::linear_rgb(0.20, 0.26, 0.36),
+            falloff: FogFalloff::Exponential { density: 0.00075 },
             ..default()
         },
         MainCamera,
@@ -586,6 +496,7 @@ fn chase_camera(
         // A slightly wider first-person lens keeps the wheel, instruments and
         // dashboard in frame without losing the road ahead.
         perspective.fov = if game.chase_cam { 45.0_f32.to_radians() } else { 58.0_f32.to_radians() };
+        perspective.far = 4000.0;
     }
     let car = world(v.x, v.y);
     let fwd = Vec3::new(v.heading.cos(), 0.0, -v.heading.sin());
