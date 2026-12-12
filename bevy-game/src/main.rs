@@ -14,7 +14,7 @@ use bevy::light::{
 use bevy::input::touch::Touches;
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
+use bevy::window::{PresentMode, PrimaryWindow};
 use std::collections::HashMap;
 use physics::*;
 
@@ -32,6 +32,21 @@ const CAR_MODEL_YAW: f32 = std::f32::consts::FRAC_PI_2;
 const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 const LOW_POWER: bool = MOBILE || cfg!(target_arch = "wasm32");
 
+/// Mobile thermal profile (v0.2.1). Sustained play on the S25 Ultra made
+/// the phone extremely hot: the window used the default Fifo present mode
+/// on a 120 Hz panel (up to 120 fps) and rendered the HDR PBR scene at
+/// full QHD+ native resolution. Mobile now renders the 3D scene into a
+/// scaled render target (upscaled by the UI camera, so HUD/touch stay at
+/// native resolution), paces frames to 60 fps in game (30 fps in menus),
+/// and steps the render scale down further under sustained load/heat soak.
+const MOBILE_FPS_GAME: f32 = 60.0;
+const MOBILE_FPS_MENU: f32 = 30.0;
+/// Render-scale levels for the dynamic thermal scaler (index = level).
+const MOBILE_RENDER_SCALES: [f32; 3] = [0.75, 0.65, 0.55];
+/// Physics rate on mobile (desktop/web keep 240 Hz).
+const MOBILE_PHYSICS_HZ: f32 = 120.0;
+const DESKTOP_PHYSICS_HZ: f32 = 240.0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Loading,
@@ -40,6 +55,47 @@ enum Screen {
     Playing,
     Paused,
     Finished,
+}
+
+/// Dynamic thermal scaler state (mobile only; inert elsewhere).
+#[derive(Resource)]
+struct Thermal {
+    /// Current render-scale level into MOBILE_RENDER_SCALES.
+    level: usize,
+    /// Handle of the scaled 3D render target (mobile only).
+    target: Option<Handle<Image>>,
+    /// Size the render target was last resized to.
+    target_size: UVec2,
+    /// EMA of frame delta while playing (seconds).
+    frame_ema: f32,
+    /// EMA of frame-pacer sleep while playing (seconds); large sleep =
+    /// plenty of headroom at the 60 fps cap.
+    sleep_ema: f32,
+    /// Seconds since the last level change (hysteresis).
+    since_change: f32,
+    /// Continuous-play heat-soak accumulator (seconds, decays in menus).
+    heat: f32,
+}
+
+impl Default for Thermal {
+    fn default() -> Self {
+        Self {
+            level: 0,
+            target: None,
+            target_size: UVec2::ZERO,
+            frame_ema: 1.0 / 60.0,
+            sleep_ema: 0.0,
+            since_change: 0.0,
+            heat: 0.0,
+        }
+    }
+}
+
+/// Frame pacer state: next frame deadline on the monotonic clock.
+#[derive(Resource, Default)]
+struct FramePacer {
+    next_deadline: Option<std::time::Instant>,
+    last_sleep: std::time::Duration,
 }
 
 #[derive(Resource)]
@@ -170,6 +226,10 @@ fn main() {
             primary_window: Some(Window {
                 title: "GRIP ZERO - Bevy PBR".into(),
                 resolution: (1280, 800).into(),
+                // Explicit vsync; on mobile the frame pacer additionally
+                // caps rendering to 60 fps so a 120 Hz panel does not
+                // double GPU work (and heat) for no gameplay benefit.
+                present_mode: PresentMode::Fifo,
                 // iOS: borderless fullscreen landscape game surface, no
                 // status bar / home indicator (orientation itself is locked
                 // to landscape in ios/GripZero/Info.plist).
@@ -198,8 +258,13 @@ fn main() {
         .insert_resource(Game::new(0))
         .insert_resource(TouchState::default())
         .insert_resource(Flow::default())
+        .insert_resource(Thermal::default())
+        .insert_resource(FramePacer::default())
         .add_systems(Startup, setup)
-        .add_systems(Update, (loading_step, style_car_materials, menu_input, touch_input, input_and_physics, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui).chain())
+        // Pace first so the sleep is counted in the frame delta and the
+        // GPU gets a real idle gap every frame on mobile.
+        .add_systems(First, pace_frame)
+        .add_systems(Update, (loading_step, style_car_materials, menu_input, touch_input, input_and_physics, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
         .run();
 }
 
@@ -207,7 +272,7 @@ fn world(x: f32, y: f32) -> Vec3 {
     Vec3::new(x, 0.0, -y)
 }
 
-fn setup(mut commands: Commands, assets: Res<AssetServer>) {
+fn setup(mut commands: Commands, assets: Res<AssetServer>, mut images: ResMut<Assets<Image>>, mut thermal: ResMut<Thermal>) {
     // Frame one must be cheap and present immediately: a plain camera and
     // the loading UI only. The environment, car, HDRI skybox and touch
     // overlay spawn over the following frames in `loading_step`, so
@@ -215,12 +280,60 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>) {
     // spread out instead of blocking the main thread into an ANR
     // (observed on Galaxy S25 Ultra: partial render + repeated
     // "not responding" dialogs until the driver cache warmed up).
-    commands.spawn((
+    let mut camera = commands.spawn((
         Camera3d::default(),
         Msaa::Off,
         Transform::from_xyz(-10.0, 4.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y),
         MainCamera,
     ));
+    if MOBILE {
+        // Render the 3D scene at MOBILE_RENDER_SCALES[0] of native
+        // resolution into an image; a fullscreen UI image node upscales
+        // it while HUD/menus/touch stay native and crisp. The target is
+        // resized to the real surface size by `thermal_scaler` once the
+        // window reports it (the startup size is a placeholder).
+        use bevy::render::render_resource::{
+            Extent3d, TextureDimension, TextureFormat, TextureUsages,
+        };
+        let size = Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 };
+        let mut image = Image::new_fill(
+            size,
+            TextureDimension::D2,
+            &[0, 0, 0, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        image.texture_descriptor.usage =
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+        let handle = images.add(image);
+        camera.insert(bevy::camera::RenderTarget::Image(bevy::camera::ImageRenderTarget {
+            handle: handle.clone(),
+            scale_factor: 1.0,
+        }));
+        thermal.target = Some(handle.clone());
+        thermal.target_size = UVec2::new(size.width, size.height);
+        // UI camera: native resolution, draws the upscaled scene image
+        // plus all HUD/menu UI. It must not clear (the image covers the
+        // screen) and is the default UI camera so picking targets it.
+        commands.spawn((
+            Camera2d,
+            Camera { order: 1, clear_color: ClearColorConfig::None, ..default() },
+            Msaa::Off,
+            bevy::ui::IsDefaultUiCamera,
+        ));
+        commands.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            ImageNode { image: handle, image_mode: NodeImageMode::Stretch, ..default() },
+            GlobalZIndex(-10),
+        ));
+    }
     spawn_menu_ui(&mut commands, &assets);
     commands.spawn((
         Text::new(""),
@@ -230,6 +343,126 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>) {
         GlobalZIndex(20),
         BannerText,
     ));
+}
+
+/// Cap the frame rate on mobile by sleeping until the next frame
+/// deadline at the start of the frame. 60 fps while driving/countdown,
+/// 30 fps in menus/pause/results so the phone cools between rounds.
+/// Desktop/web are untouched (vsync only).
+fn pace_frame(flow: Res<Flow>, mut pacer: ResMut<FramePacer>) {
+    if !MOBILE {
+        return;
+    }
+    let fps = if matches!(flow.screen, Screen::Playing | Screen::Countdown) {
+        MOBILE_FPS_GAME
+    } else {
+        MOBILE_FPS_MENU
+    };
+    let period = std::time::Duration::from_secs_f32(1.0 / fps);
+    let now = std::time::Instant::now();
+    pacer.last_sleep = std::time::Duration::ZERO;
+    if let Some(deadline) = pacer.next_deadline {
+        if deadline > now {
+            let sleep = deadline - now;
+            // Sleep most of the gap; a short final spin would burn the
+            // CPU power we are trying to save, and Fifo vsync absorbs
+            // the sub-millisecond wake jitter.
+            std::thread::sleep(sleep);
+            pacer.last_sleep = sleep;
+        }
+    }
+    let start = std::time::Instant::now();
+    // Advance from the previous deadline to keep a steady cadence, but
+    // never try to catch up more than one period after a hitch.
+    let next = match pacer.next_deadline {
+        Some(deadline) if deadline + period > start => deadline + period,
+        _ => start + period,
+    };
+    pacer.next_deadline = Some(next);
+}
+
+/// Keep the mobile render target at window_physical * current scale and
+/// adapt the scale level to sustained load:
+/// - step down if the frame EMA stays above ~18.5 ms while playing
+///   (the GPU/CPU cannot hold 60 fps at the current scale),
+/// - step down one level after ~4 minutes of continuous play (heat
+///   soak: frame time can look fine while the phone still gets hot),
+/// - step back up only with clear headroom (pacer sleeping > 4 ms on
+///   average) and after a long cooldown, to avoid oscillation.
+fn thermal_scaler(
+    time: Res<Time>,
+    flow: Res<Flow>,
+    pacer: Res<FramePacer>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut thermal: ResMut<Thermal>,
+    mut images: ResMut<Assets<Image>>,
+    mut shadow_map: ResMut<DirectionalLightShadowMap>,
+) {
+    if !MOBILE {
+        return;
+    }
+    let dt = time.delta_secs().min(0.1);
+    thermal.since_change += dt;
+    if flow.screen == Screen::Playing {
+        thermal.heat = (thermal.heat + dt).min(360.0);
+        let alpha = (dt * 2.0).min(1.0);
+        thermal.frame_ema += (time.delta_secs() - thermal.frame_ema) * alpha;
+        thermal.sleep_ema += (pacer.last_sleep.as_secs_f32() - thermal.sleep_ema) * alpha;
+    } else {
+        // Menus run at 30 fps; let the soak accumulator cool off.
+        thermal.heat = (thermal.heat - dt * 2.0).max(0.0);
+    }
+
+    let max_level = MOBILE_RENDER_SCALES.len() - 1;
+    let mut level = thermal.level;
+    if flow.screen == Screen::Playing && thermal.since_change > 2.0 {
+        if thermal.frame_ema > 0.0185 && level < max_level {
+            level += 1;
+        } else if thermal.heat > 240.0 && level < 1 {
+            level = 1;
+        } else if thermal.heat < 60.0
+            && thermal.sleep_ema > 0.004
+            && thermal.since_change > 20.0
+            && level > 0
+        {
+            level -= 1;
+        }
+    }
+    if level != thermal.level {
+        thermal.level = level;
+        thermal.since_change = 0.0;
+        thermal.frame_ema = 1.0 / MOBILE_FPS_GAME;
+        info!(
+            "grip-zero: thermal scaler level {} (render scale {:.2})",
+            level, MOBILE_RENDER_SCALES[level]
+        );
+        // Deepest level also halves the shadow map; restoring is cheap
+        // and only happens on a level change.
+        let shadow_size = if level >= max_level { 512 } else { 1024 };
+        if shadow_map.size != shadow_size {
+            shadow_map.size = shadow_size;
+        }
+    }
+
+    // Resize the render target to match the surface and current scale.
+    let Some(handle) = thermal.target.clone() else { return };
+    let Ok(window) = windows.single() else { return };
+    let scale = MOBILE_RENDER_SCALES[thermal.level];
+    let wanted = UVec2::new(
+        ((window.physical_width() as f32 * scale) as u32).max(320),
+        ((window.physical_height() as f32 * scale) as u32).max(240),
+    );
+    if wanted != thermal.target_size {
+        if let Some(mut image) = images.get_mut(&handle) {
+            image.resize(bevy::render::render_resource::Extent3d {
+                width: wanted.x,
+                height: wanted.y,
+                depth_or_array_layers: 1,
+            });
+            thermal.target_size = wanted;
+            info!("grip-zero: render target {}x{} (scale {:.2})", wanted.x, wanted.y, scale);
+        }
+    }
 }
 
 /// Staged startup: one heavy step every few frames while the loading
@@ -350,7 +583,7 @@ fn spawn_car_and_lights(
         CascadeShadowConfigBuilder {
             num_cascades: if LOW_POWER { 1 } else { 4 },
             minimum_distance: 0.5,
-            maximum_distance: if MOBILE { 60.0 } else { 90.0 },
+            maximum_distance: if MOBILE { 45.0 } else { 90.0 },
             first_cascade_far_bound: 18.0,
             overlap_proportion: 0.2,
         }
@@ -555,7 +788,7 @@ fn input_and_physics(
         game.vehicle.selector = if game.vehicle.selector == Selector::Reverse { Selector::Drive } else { Selector::Reverse };
     }
 
-    game.vehicle.step(controls, &surface_at, dt);
+    game.vehicle.step_hz(controls, &surface_at, dt, if MOBILE { MOBILE_PHYSICS_HZ } else { DESKTOP_PHYSICS_HZ });
     game.elapsed += dt;
     let slip = game.vehicle.body_slip_deg().abs();
     game.peak_slip_deg = game.peak_slip_deg.max(slip);
@@ -676,34 +909,68 @@ fn sync_car_visibility(
     children: Query<&Children>,
     names: Query<&Name>,
     mut visibilities: Query<&mut Visibility>,
+    mut cache: Local<Option<(bool, Vec<(Entity, bool, bool)>)>>,
 ) {
-    let mut stack: Vec<(Entity, bool)> = roots.iter().map(|entity| (entity, true)).collect();
-    let mut parts = Vec::new();
-    while let Some((entity, is_root)) = stack.pop() {
-        let name = names.get(entity).map(|name| name.as_str().to_owned()).unwrap_or_default();
-        parts.push((entity, is_root, name));
-        if let Ok(entity_children) = children.get(entity) {
-            stack.extend(entity_children.iter().map(|child| (child, false)));
+    // The GLB node tree is static once loaded; walking it (and cloning
+    // every node name) every frame was pure CPU waste. Cache the
+    // (entity, is_root, is_cockpit) list and only re-apply visibility
+    // when the camera mode flips.
+    let needs_build = match &*cache {
+        None => true,
+        Some((_, parts)) => parts.len() < 20,
+    };
+    if needs_build {
+        let mut stack: Vec<(Entity, bool)> = roots.iter().map(|entity| (entity, true)).collect();
+        let mut parts = Vec::new();
+        while let Some((entity, is_root)) = stack.pop() {
+            let cockpit = names
+                .get(entity)
+                .map(|name| is_cockpit_part(name.as_str()))
+                .unwrap_or(false);
+            parts.push((entity, is_root, cockpit));
+            if let Ok(entity_children) = children.get(entity) {
+                stack.extend(entity_children.iter().map(|child| (child, false)));
+            }
         }
+        if parts.len() < 20 {
+            return; // GLB scene not loaded yet.
+        }
+        *cache = Some((!game.chase_cam, parts));
     }
-
-    for (entity, is_root, name) in parts {
-        if let Ok(mut visibility) = visibilities.get_mut(entity) {
-            *visibility = if game.chase_cam || is_root || is_cockpit_part(&name) {
+    let Some((applied_chase, parts)) = &mut *cache else { return };
+    if *applied_chase == game.chase_cam {
+        return;
+    }
+    *applied_chase = game.chase_cam;
+    for (entity, is_root, cockpit) in parts.iter() {
+        if let Ok(mut visibility) = visibilities.get_mut(*entity) {
+            let wanted = if game.chase_cam || *is_root || *cockpit {
                 Visibility::Visible
             } else {
                 Visibility::Hidden
             };
+            if *visibility != wanted {
+                *visibility = wanted;
+            }
         }
     }
 }
 
 fn update_hud(
     game: Res<Game>,
-    touch: Res<TouchState>,
+    time: Res<Time>,
+    mut accum: Local<f32>,
     mut parts: Query<(&HudPart, &mut Text)>,
     mut banner: Query<&mut Text, (With<BannerText>, Without<HudPart>)>,
 ) {
+    // HUD text at 10 Hz: reformatting strings and relayouting text every
+    // frame (up to 120x/s before the cap) is wasted CPU/battery; 10 Hz
+    // still reads as live for speed/rpm/info.
+    *accum += time.delta_secs();
+    if *accum < 0.1 {
+        return;
+    }
+    *accum = 0.0;
     let v = &game.vehicle;
     let zone = Zone::at(v.x).surface();
     let gear = match v.selector {
@@ -714,7 +981,7 @@ fn update_hud(
     };
     let w = &v.wheels;
     for (part, mut text) in &mut parts {
-        **text = match part {
+        let new = match part {
             HudPart::Speed => format!("{:.0}", v.speed_kmh()),
             HudPart::Gear => gear.clone(),
             HudPart::Rpm => format!("{:.0}", v.rpm),
@@ -734,11 +1001,15 @@ fn update_hud(
             ),
             HudPart::Help => continue,
         };
+        if **text != new {
+            **text = new;
+        }
     }
     if let Ok(mut b) = banner.single_mut() {
-        **b = String::new();
+        if !b.is_empty() {
+            **b = String::new();
+        }
     }
-    let _ = touch;
 }
 
 fn restart_keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut flow: ResMut<Flow>, mut touch: ResMut<TouchState>) {
@@ -1166,6 +1437,7 @@ fn touch_input(
     mut state: ResMut<TouchState>,
     mut game: ResMut<Game>,
     mut flow: ResMut<Flow>,
+    mut positions: Local<HashMap<u64, Vec2>>,
 ) {
     if keys.just_pressed(KeyCode::KeyP) || keys.just_pressed(KeyCode::Escape) {
         match flow.screen {
@@ -1205,8 +1477,9 @@ fn touch_input(
         state.pointers.remove(&MOUSE_POINTER);
     }
 
-    // Current position of every tracked pointer.
-    let mut positions: HashMap<u64, Vec2> = HashMap::new();
+    // Current position of every tracked pointer (map reused across
+    // frames instead of allocating a fresh HashMap every frame).
+    positions.clear();
     for touch in touches.iter() {
         positions.insert(touch.id(), touch.position());
     }
@@ -1280,23 +1553,36 @@ fn layout_touch_ui(
     mut texts: Query<(&HudPart, &mut Node, &mut TextFont, &mut Visibility), (Without<ControlNode>, Without<FillBar>)>,
     mut spans: Query<&mut TextFont, (With<TextSpan>, Without<HudPart>)>,
     mut root: Query<&mut Visibility, (With<TouchRoot>, Without<ControlNode>, Without<HudPart>)>,
+    mut last_size: Local<Option<(u32, u32, usize, usize)>>,
 ) {
     let Ok(window) = windows.single() else { return };
     let layout = Layout::compute(window.width(), window.height());
     state.layout = layout;
+    // Rewriting every Node/TextFont each frame forces a full UI relayout
+    // each frame. Node geometry and font sizes only depend on the window
+    // size, so only rewrite them on resize; per-frame work below is
+    // limited to wheel rotation, fill bars, pressed state and visibility.
+    let size_key = (window.physical_width(), window.physical_height(), controls.iter().count(), texts.iter().count());
+    let relayout = *last_size != Some(size_key);
+    *last_size = Some(size_key);
     let s = layout.scale;
     let manual = game.vehicle.mode == GearMode::Manual;
     let pressed = |kind: ControlKind| state.pointers.values().any(|k| *k == kind);
 
     let in_game = matches!(flow.screen, Screen::Playing | Screen::Countdown);
     if let Ok(mut vis) = root.single_mut() {
-        *vis = if state.visible && in_game { Visibility::Inherited } else { Visibility::Hidden };
+        let wanted = if state.visible && in_game { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != wanted {
+            *vis = wanted;
+        }
     }
 
     for (control, mut node, mut image, mut transform, mut vis) in &mut controls {
         let kind = control.0;
         let rect = layout.rect(kind);
-        *node = abs_node(rect);
+        if relayout {
+            *node = abs_node(rect);
+        }
         let is_pressed = pressed(kind);
         image.color = if is_pressed {
             Color::srgb(1.22, 1.22, 1.26)
@@ -1312,14 +1598,20 @@ fn layout_touch_ui(
             Rot2::IDENTITY
         };
         if kind == ControlKind::HudBar {
-            *vis = if in_game || matches!(flow.screen, Screen::Paused | Screen::Finished) {
+            let wanted = if in_game || matches!(flow.screen, Screen::Paused | Screen::Finished) {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
             };
+            if *vis != wanted {
+                *vis = wanted;
+            }
         }
         if matches!(kind, ControlKind::PaddleMinus | ControlKind::PaddlePlus) {
-            *vis = if manual { Visibility::Inherited } else { Visibility::Hidden };
+            let wanted = if manual { Visibility::Inherited } else { Visibility::Hidden };
+            if *vis != wanted {
+                *vis = wanted;
+            }
         }
     }
 
@@ -1373,11 +1665,17 @@ fn layout_touch_ui(
 
     for (part, mut node, mut font, mut vis) in &mut texts {
         if !matches!(part, HudPart::Help) {
-            *vis = if in_game || matches!(flow.screen, Screen::Paused | Screen::Finished) {
+            let wanted = if in_game || matches!(flow.screen, Screen::Paused | Screen::Finished) {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
             };
+            if *vis != wanted {
+                *vis = wanted;
+            }
+        }
+        if !relayout && !matches!(part, HudPart::Help) {
+            continue;
         }
         match part {
             HudPart::Speed => {
@@ -1408,12 +1706,17 @@ fn layout_touch_ui(
             HudPart::Help => {
                 *node = abs_node(Rect::new(0.0, window.height() - 36.0 * s, window.width(), window.height() - 8.0 * s));
                 font.font_size = bevy::text::FontSize::Px(15.0 * s);
-                *vis = if state.visible || !in_game { Visibility::Hidden } else { Visibility::Inherited };
+                let wanted = if state.visible || !in_game { Visibility::Hidden } else { Visibility::Inherited };
+                if *vis != wanted {
+                    *vis = wanted;
+                }
             }
         }
     }
-    for mut font in &mut spans {
-        font.font_size = bevy::text::FontSize::Px(19.0 * s);
+    if relayout {
+        for mut font in &mut spans {
+            font.font_size = bevy::text::FontSize::Px(19.0 * s);
+        }
     }
 }
 
@@ -1618,6 +1921,7 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                 }
             });
             menu_text(root, &font, "터치 또는 Enter로 시작 · 조향 휠은 실제 차량 각도까지 돌아갑니다", 17.0, dim);
+            menu_text(root, &font, concat!("v", env!("CARGO_PKG_VERSION")), 14.0, dim);
         });
 
     // Pause panel.
@@ -1743,14 +2047,19 @@ fn sync_menu_ui(
             MenuLayer::Result => flow.screen == Screen::Finished,
             MenuLayer::Countdown => flow.screen == Screen::Countdown,
         };
-        *vis = if show { Visibility::Inherited } else { Visibility::Hidden };
+        let wanted = if show { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != wanted {
+            *vis = wanted;
+        }
     }
-    if let Ok(mut node) = bar.single_mut() {
+    if flow.screen == Screen::Loading {
+        if let Ok(mut node) = bar.single_mut() {
         // Step progress plus a gentle pulse so the bar visibly animates
         // even while a heavy step runs between frames.
         let base = (flow.load_step as f32 + (flow.load_frames as f32 / 24.0).min(0.9)) / 4.0;
         let pulse = (time.elapsed_secs() * 2.2).sin() * 0.012;
-        node.width = Val::Percent(((base + pulse).clamp(0.03, 0.99)) * 100.0);
+            node.width = Val::Percent(((base + pulse).clamp(0.03, 0.99)) * 100.0);
+        }
     }
     for (label, mut text) in &mut labels {
         match label {
@@ -1797,21 +2106,60 @@ fn sync_menu_ui(
 }
 
 /// Rotate the in-cockpit 3D steering wheel by the same real angle as the
-/// virtual touch wheel. GLB wheel nodes have identity transforms with
-/// geometry baked around the origin, so rotating about local Z (the
-/// column axis in Bevy space) spins the rim in place.
+/// virtual touch wheel.
+///
+/// GLB facts (verified from the node matrices / mesh bounds): the wheel
+/// parts (InteriorSteeringWheel01-04, InteriorSteeringEmblem) are
+/// children of InteriorSteeringCylinder with a base rotation of
+/// RotX(+21.7 deg) -- the steering-column tilt -- and their geometry
+/// lies in the local XZ plane (width X, height Z, thin in Y), so the
+/// wheel-plane normal / column axis is the local Y axis. The previous
+/// code overwrote the transform with RotZ(angle), destroying the tilt
+/// and spinning the wheel about an in-plane axis (it yawed/flipped
+/// instead of turning). Compose instead: base_rotation * RotY(angle),
+/// which spins about the column axis while preserving the tilt.
+/// Sign: composing the GLB parent matrices, local +Y points back
+/// toward the driver (and local +X toward the car's left), so a
+/// positive RotY would read counter-clockwise from the driver's seat.
+/// A positive (rightward, clockwise) touch-wheel angle therefore spins
+/// as RotY(-angle).
 fn sync_steering_wheel(
     touch: Res<TouchState>,
     names: Query<(Entity, &Name)>,
     mut transforms: Query<&mut Transform>,
+    mut cache: Local<Option<(f32, Vec<(Entity, Quat)>)>>,
 ) {
-    let angle = -touch.wheel_angle_deg.to_radians();
-    for (entity, name) in &names {
-        let n = name.as_str();
-        if n.starts_with("InteriorSteeringWheel") || n == "InteriorSteeringEmblem" {
-            if let Ok(mut transform) = transforms.get_mut(entity) {
-                transform.rotation = Quat::from_rotation_z(angle);
+    // Cache the wheel entities and their base rotations once the GLB has
+    // loaded; scanning every named node every frame was wasted CPU.
+    let needs_build = match &*cache {
+        None => true,
+        Some((_, parts)) => parts.is_empty(),
+    };
+    if needs_build {
+        let mut parts = Vec::new();
+        for (entity, name) in &names {
+            let n = name.as_str();
+            if n.starts_with("InteriorSteeringWheel") || n == "InteriorSteeringEmblem" {
+                if let Ok(transform) = transforms.get(entity) {
+                    parts.push((entity, transform.rotation));
+                }
             }
+        }
+        if parts.is_empty() {
+            return; // GLB scene not loaded yet.
+        }
+        *cache = Some((f32::NAN, parts));
+    }
+    let Some((applied_angle, parts)) = &mut *cache else { return };
+    let angle_deg = touch.wheel_angle_deg;
+    if (*applied_angle - angle_deg).abs() < 0.01 {
+        return;
+    }
+    *applied_angle = angle_deg;
+    let spin = Quat::from_rotation_y(-angle_deg.to_radians());
+    for (entity, base) in parts.iter() {
+        if let Ok(mut transform) = transforms.get_mut(*entity) {
+            transform.rotation = *base * spin;
         }
     }
 }

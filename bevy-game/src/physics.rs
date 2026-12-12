@@ -126,13 +126,6 @@ impl VehicleSpec {
         }
     }
 
-    fn a(&self) -> f32 {
-        self.wheelbase * (1.0 - self.front_weight)
-    }
-
-    fn b(&self) -> f32 {
-        self.wheelbase * self.front_weight
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -198,6 +191,54 @@ pub struct Vehicle {
 pub struct Surface {
     pub mu: f32,
     pub name: &'static str,
+}
+
+/// Copyable snapshot of the scalar VehicleSpec fields used per substep.
+#[derive(Clone, Copy)]
+struct SpecScalars {
+    mass: f32,
+    wheelbase: f32,
+    track: f32,
+    cg_height: f32,
+    front_weight: f32,
+    yaw_inertia: f32,
+    drivetrain: Drivetrain,
+    idle_rpm: f32,
+    redline_rpm: f32,
+    gear_count: usize,
+    wheel_radius: f32,
+    wheel_inertia: f32,
+    max_brake_torque: f32,
+    max_steer: f32,
+    drag_area: f32,
+}
+
+impl SpecScalars {
+    fn from(spec: &VehicleSpec) -> Self {
+        Self {
+            mass: spec.mass,
+            wheelbase: spec.wheelbase,
+            track: spec.track,
+            cg_height: spec.cg_height,
+            front_weight: spec.front_weight,
+            yaw_inertia: spec.yaw_inertia,
+            drivetrain: spec.drivetrain,
+            idle_rpm: spec.idle_rpm,
+            redline_rpm: spec.redline_rpm,
+            gear_count: spec.gear_ratios.len(),
+            wheel_radius: spec.wheel_radius,
+            wheel_inertia: spec.wheel_inertia,
+            max_brake_torque: spec.max_brake_torque,
+            max_steer: spec.max_steer,
+            drag_area: spec.drag_area,
+        }
+    }
+    fn a(&self) -> f32 {
+        self.wheelbase * (1.0 - self.front_weight)
+    }
+    fn b(&self) -> f32 {
+        self.wheelbase * self.front_weight
+    }
 }
 
 impl Vehicle {
@@ -303,8 +344,20 @@ impl Vehicle {
         (c * (bs - e * (bs - bs.atan())).atan()).sin()
     }
 
+    #[allow(dead_code)] // 240 Hz reference entry, used by tests
     pub fn step(&mut self, input: Controls, surface_at: &dyn Fn(f32, f32) -> Surface, dt: f32) {
-        let steps = ((dt / FIXED_DT).round() as usize).max(1);
+        self.step_hz(input, surface_at, dt, 1.0 / FIXED_DT);
+    }
+
+    /// Step at an explicit substep rate. Desktop/web use 240 Hz; mobile
+    /// uses 120 Hz for thermals (half the substeps). The tyre/wheel
+    /// integration stays stable at 120 Hz -- forces are friction-limited
+    /// (especially on ice, mu 0.12) and wheel-speed updates are damped by
+    /// the brake-torque clamp -- which the 120 Hz tests below verify
+    /// against the 240 Hz reference behaviour.
+    pub fn step_hz(&mut self, input: Controls, surface_at: &dyn Fn(f32, f32) -> Surface, dt: f32, hz: f32) {
+        let fixed_dt = 1.0 / hz.max(1.0);
+        let steps = ((dt / fixed_dt).round() as usize).max(1);
         let h = dt / steps as f32;
         for _ in 0..steps {
             self.substep(input, surface_at, h);
@@ -312,7 +365,9 @@ impl Vehicle {
     }
 
     fn substep(&mut self, input: Controls, surface_at: &dyn Fn(f32, f32) -> Surface, dt: f32) {
-        let spec = self.spec.clone();
+        // Copy the scalar spec fields instead of cloning the whole spec
+        // (which allocated the gear-ratio Vec on every substep).
+        let spec = SpecScalars::from(&self.spec);
         let throttle = input.throttle.clamp(0.0, 1.0);
         let brake = input.brake.clamp(0.0, 1.0);
 
@@ -328,7 +383,7 @@ impl Vehicle {
         if self.mode == GearMode::Auto && self.selector == Selector::Drive && self.shift_cooldown <= 0.0 {
             let up = spec.redline_rpm * 0.82;
             let down = spec.redline_rpm * 0.36;
-            if self.rpm > up && self.gear < spec.gear_ratios.len() {
+            if self.rpm > up && self.gear < spec.gear_count {
                 self.gear += 1;
                 self.shift_cooldown = 0.45;
             } else if self.rpm < down && self.gear > 1 {
@@ -581,6 +636,61 @@ mod tests {
         v.selector = Selector::Neutral;
         run(&mut v, Controls { throttle: 1.0, ..Default::default() }, &dry, 2.0);
         assert!(v.speed_kmh() < 54.0);
+    }
+
+    fn run_hz(v: &mut Vehicle, c: Controls, surf: &dyn Fn(f32, f32) -> Surface, secs: f32, hz: f32) {
+        let mut t = 0.0;
+        while t < secs {
+            v.step_hz(c, surf, 1.0 / 60.0, hz);
+            t += 1.0 / 60.0;
+        }
+    }
+
+    #[test]
+    fn mobile_120hz_matches_240hz_braking_and_accel() {
+        // Ice braking distance at the mobile 120 Hz rate must stay close
+        // to the 240 Hz reference (no stability/handling regression).
+        let dist = |hz: f32| {
+            let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 22.0);
+            run_hz(&mut v, Controls { brake: 1.0, ..Default::default() }, &ice, 12.0, hz);
+            v.x
+        };
+        let (d240, d120) = (dist(240.0), dist(120.0));
+        assert!((d120 - d240).abs() / d240 < 0.05, "ice braking 240Hz {d240} 120Hz {d120}");
+
+        let speed = |hz: f32| {
+            let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 0.0);
+            run_hz(&mut v, Controls { throttle: 1.0, ..Default::default() }, &dry, 6.0, hz);
+            v.speed_kmh()
+        };
+        let (s240, s120) = (speed(240.0), speed(120.0));
+        assert!((s120 - s240).abs() / s240 < 0.03, "accel 240Hz {s240} 120Hz {s120}");
+    }
+
+    #[test]
+    fn mobile_120hz_ice_steering_and_abuse_stay_finite() {
+        // Full-lock steering on ice at 120 Hz: lateral grip stays low
+        // (no numerical grip explosion) and state stays finite.
+        let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 20.0);
+        let mut peak = 0.0f32;
+        for _ in 0..120 {
+            v.step_hz(Controls { steer: 1.0, ..Default::default() }, &ice, 1.0 / 60.0, 120.0);
+            peak = peak.max(v.ay.abs());
+            assert!(v.x.is_finite() && v.vx.is_finite() && v.yaw_rate.is_finite());
+        }
+        assert!(peak < 3.0, "ice peak ay at 120Hz {peak}");
+
+        let mut v = Vehicle::new(VehicleSpec::delivery_fwd(), 0.0, 0.0, 0.0, 30.0);
+        for i in 0..2000 {
+            let c = Controls {
+                steer: if (i / 40) % 2 == 0 { 1.0 } else { -1.0 },
+                throttle: 1.0,
+                brake: if i % 90 < 30 { 1.0 } else { 0.0 },
+                handbrake: i % 200 < 20,
+            };
+            v.step_hz(c, &ice, 1.0 / 60.0, 120.0);
+            assert!(v.x.is_finite() && v.vx.is_finite() && v.yaw_rate.is_finite());
+        }
     }
 
     #[test]
