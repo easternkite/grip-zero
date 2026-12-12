@@ -3,6 +3,13 @@
 #[path = "physics.rs"]
 mod physics;
 
+use bevy::camera::{Exposure, Hdr};
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::light::{
+    CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, ShadowFilteringMethod,
+    Skybox,
+};
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use physics::*;
 
@@ -112,10 +119,13 @@ fn main() {
             ..default()
         }))
         .insert_resource(ClearColor(Color::srgb(0.55, 0.65, 0.78)))
-        .insert_resource(GlobalAmbientLight { color: Color::srgb(0.75, 0.82, 0.95), brightness: 420.0, ..default() })
+        .insert_resource(GlobalAmbientLight { color: Color::srgb(0.75, 0.82, 0.95), brightness: 220.0, ..default() })
+        .insert_resource(DirectionalLightShadowMap {
+            size: if cfg!(target_arch = "wasm32") { 2048 } else { 4096 },
+        })
         .insert_resource(Game::new(0))
         .add_systems(Startup, setup)
-        .add_systems(Update, (input_and_physics, sync_car, chase_camera, sync_car_visibility, update_hud, restart_keys).chain())
+        .add_systems(Update, (style_car_materials, input_and_physics, sync_car, chase_camera, sync_car_visibility, update_hud, restart_keys).chain())
         .run();
 }
 
@@ -142,6 +152,11 @@ fn pbr(
     StandardMaterial {
         base_color_texture: Some(tiled(assets, leak(format!("textures/{name}_diff.jpg")), true)),
         normal_map_texture: Some(tiled(assets, leak(format!("textures/{name}_nor_gl.jpg")), false)),
+        metallic_roughness_texture: Some(tiled(
+            assets,
+            leak(format!("textures/{name}_rough.jpg")),
+            false,
+        )),
         perceptual_roughness: roughness,
         metallic: 0.0,
         uv_transform: bevy::math::Affine2::from_scale(Vec2::new(tile_u, tile_v)),
@@ -211,7 +226,7 @@ fn setup(
     let lamp_mesh = meshes.add(Cuboid::new(0.5, 0.18, 0.5));
     let lamp_mat = materials.add(StandardMaterial {
         base_color: Color::WHITE,
-        emissive: LinearRgba::rgb(9.0, 8.0, 5.5),
+        emissive: LinearRgba::rgb(5_000.0, 4_400.0, 3_000.0),
         ..default()
     });
     let mut x = 0.0;
@@ -236,7 +251,7 @@ fn setup(
     let cone_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.32, 0.05),
         perceptual_roughness: 0.5,
-        emissive: LinearRgba::rgb(0.8, 0.15, 0.0),
+        emissive: LinearRgba::rgb(60.0, 11.0, 0.0),
         ..default()
     });
     for (i, (cx, cy)) in game.cones.iter().enumerate() {
@@ -252,7 +267,7 @@ fn setup(
     // Finish gate.
     let gate_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.1, 1.0, 0.5),
-        emissive: LinearRgba::rgb(0.0, 4.0, 1.8),
+        emissive: LinearRgba::rgb(0.0, 4_000.0, 1_800.0),
         ..default()
     });
     commands.spawn((
@@ -276,21 +291,73 @@ fn setup(
                 });
         });
 
-    // Sun, camera, fog.
+    // Sun aligned with the HDRI sun, plus an HDRI skybox / image-based
+    // lighting pair. The cubemaps are prefiltered offline (see
+    // assets/CREDITS.md) so the same path works on WebGL2, where runtime
+    // environment-map generation and the physical atmosphere need compute
+    // shaders that are unavailable.
+    let sun_dir = Vec3::new(0.5283, 0.7420, 0.4128).normalize();
     commands.spawn((
-        DirectionalLight { illuminance: 14_000.0, shadow_maps_enabled: true, color: Color::srgb(1.0, 0.95, 0.85), ..default() },
-        Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -0.9, -0.6, 0.0)),
+        DirectionalLight {
+            illuminance: 18_000.0,
+            shadow_maps_enabled: true,
+            color: Color::srgb(1.0, 0.96, 0.88),
+            ..default()
+        },
+        CascadeShadowConfigBuilder {
+            num_cascades: if cfg!(target_arch = "wasm32") { 1 } else { 4 },
+            minimum_distance: 0.5,
+            maximum_distance: 90.0,
+            first_cascade_far_bound: 18.0,
+            overlap_proportion: 0.2,
+        }
+        .build(),
+        Transform::from_translation(sun_dir * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    commands.spawn((
+    let sky_diffuse = assets.load("environment_maps/sky_diffuse_rgb9e5.ktx2");
+    let sky_specular = assets.load("environment_maps/sky_specular_rgb9e5.ktx2");
+    let mut camera = commands.spawn((
         Camera3d::default(),
+        Hdr,
+        Exposure { ev100: 12.0 },
+        Tonemapping::AcesFitted,
+        Bloom {
+            intensity: 0.08,
+            low_frequency_boost: 0.1,
+            prefilter: BloomPrefilter { threshold: 1.0, threshold_softness: 0.3 },
+            composite_mode: BloomCompositeMode::Additive,
+            ..Bloom::NATURAL
+        },
+        Msaa::Off,
+        ShadowFilteringMethod::Gaussian,
+        Skybox {
+            image: Some(sky_specular.clone()),
+            brightness: 3_000.0,
+            ..default()
+        },
+        EnvironmentMapLight {
+            diffuse_map: sky_diffuse,
+            specular_map: sky_specular,
+            intensity: 1_200.0,
+            ..default()
+        },
         Transform::from_xyz(-10.0, 4.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y),
         DistanceFog {
-            color: Color::srgb(0.62, 0.70, 0.80),
-            falloff: FogFalloff::Exponential { density: 0.006 },
+            // Bevy applies exposure inside the PBR shader before fog, so
+            // the fog colour is in exposed radiance units matching the
+            // HDRI horizon, not cd/m^2.
+            color: Color::linear_rgb(0.18, 0.23, 0.32),
+            falloff: FogFalloff::Exponential { density: 0.0012 },
             ..default()
         },
         MainCamera,
     ));
+    // TAA needs storage textures / motion-vector support that WebGL2 lacks;
+    // the web build uses SMAA instead.
+    #[cfg(target_arch = "wasm32")]
+    camera.insert(bevy::anti_alias::smaa::Smaa::default());
+    #[cfg(not(target_arch = "wasm32"))]
+    camera.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
 
     // HUD.
     commands.spawn((
@@ -307,6 +374,102 @@ fn setup(
         Node { position_type: PositionType::Absolute, left: Val::Percent(32.0), top: Val::Percent(36.0), ..default() },
         BannerText,
     ));
+}
+
+/// Restyle the GLB's shared materials once the scene has loaded: black
+/// clearcoat paint (Grandeur-like gloss), dark tinted glass and leather-like
+/// interior roughness. StandardMaterial does not retain GLB material names,
+/// so materials are matched by their distinctive base colours / emissives.
+fn style_car_materials(
+    mut done: Local<bool>,
+    roots: Query<Entity, With<CarBody>>,
+    children: Query<&Children>,
+    mesh_materials: Query<&MeshMaterial3d<StandardMaterial>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if *done {
+        return;
+    }
+    let mut handles: Vec<Handle<StandardMaterial>> = Vec::new();
+    for root in &roots {
+        let mut stack = vec![root];
+        while let Some(entity) = stack.pop() {
+            if let Ok(material) = mesh_materials.get(entity) {
+                if !handles.contains(&material.0) {
+                    handles.push(material.0.clone());
+                }
+            }
+            if let Ok(kids) = children.get(entity) {
+                stack.extend(kids.iter());
+            }
+        }
+    }
+    if handles.is_empty() {
+        return; // GLB scene not loaded yet.
+    }
+    for handle in handles {
+        let Some(mut material) = materials.get_mut(&handle) else { continue };
+        let base = material.base_color.to_linear();
+        let emissive = material.emissive;
+        let grey = (base.red - base.green).abs() < 0.01 && (base.green - base.blue).abs() < 0.01;
+        if base.red > 0.60 && base.green < 0.02 && base.blue < 0.02
+            && (0.23..0.27).contains(&material.perceptual_roughness)
+            && emissive.red + emissive.green + emissive.blue < 0.1
+        {
+            // Paint 1 Carmine -> black clearcoat paint.
+            material.base_color = Color::srgb(0.012, 0.014, 0.018);
+            material.metallic = 0.0;
+            material.perceptual_roughness = 0.45;
+            material.clearcoat = 1.0;
+            material.clearcoat_perceptual_roughness = 0.25;
+            // Drop the GLB flake normal map: at this scale it reads as
+            // checkerboard sparkle rather than metallic flake.
+            material.normal_map_texture = None;
+            material.occlusion_texture = None;
+        } else if grey && (0.03..0.045).contains(&base.red)
+            && (0.27..0.33).contains(&material.perceptual_roughness)
+        {
+            // Paint 2 Carmine -> slightly lighter black trim paint.
+            material.base_color = Color::srgb(0.030, 0.032, 0.038);
+            material.metallic = 0.0;
+            material.perceptual_roughness = 0.30;
+            material.clearcoat = 0.8;
+            material.clearcoat_perceptual_roughness = 0.25;
+            material.normal_map_texture = None;
+            material.occlusion_texture = None;
+        } else if grey && base.red > 0.95 && material.perceptual_roughness < 0.05
+            && material.metallic < 0.05
+        {
+            // Glass (opaque white in the GLB) -> dark tinted glossy glass.
+            material.base_color = Color::srgb(0.020, 0.030, 0.040);
+            material.metallic = 0.0;
+            material.perceptual_roughness = 0.05;
+            material.clearcoat = 1.0;
+            material.clearcoat_perceptual_roughness = 0.03;
+            material.emissive = LinearRgba::BLACK;
+        } else if emissive.red > 0.9 && (0.2..0.35).contains(&emissive.green) && emissive.blue < 0.05 {
+            // Dashboard / instrument cluster: charcoal, leather roughness,
+            // brighter emissive so the instruments read under ACES.
+            material.base_color = Color::srgb(0.100, 0.105, 0.120);
+            material.perceptual_roughness = 0.55;
+            material.emissive = LinearRgba::rgb(2_500.0, 650.0, 0.0);
+        } else if (0.18..0.25).contains(&base.red) && base.green < 0.02 && base.blue < 0.02 {
+            // Interior 3 Carmine -> deep burgundy leather accent.
+            material.base_color = Color::srgb(0.320, 0.050, 0.070);
+            material.perceptual_roughness = 0.60;
+        } else if grey && (0.002..0.006).contains(&base.red)
+            && (0.35..0.45).contains(&material.perceptual_roughness)
+        {
+            // Interior 1/2 and panel sides -> charcoal plastic/leather.
+            material.base_color = Color::srgb(0.090, 0.095, 0.110);
+            material.perceptual_roughness = 0.65;
+        } else if grey && (0.04..0.065).contains(&base.red) {
+            // Mechanical metal.
+            material.metallic = 0.85;
+            material.perceptual_roughness = 0.45;
+        }
+    }
+    *done = true;
 }
 
 fn input_and_physics(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut game: ResMut<Game>) {
