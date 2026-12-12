@@ -541,6 +541,10 @@ pub struct EnvironmentConfig {
     /// Physics road length (finish line s).
     pub road_length: f32,
     pub road_half_width: f32,
+    /// Prop density 0..=1 (mobile ~0.55): spacing of posts, pines,
+    /// lamps, mounds and buildings scales by 1/density, and small props
+    /// stop casting shadows below 1.0.
+    pub density: f32,
 }
 
 /// Spawn the whole dressed environment. Returns the centerline so gameplay
@@ -555,6 +559,8 @@ pub fn spawn_environment(
     let road = RoadCenterline::straight_x(-140.0, config.road_length + 160.0);
     let (s_min, s_max) = (road.start_s(), road.end_s());
     let half_w = config.road_half_width;
+    let gap = |base: f32| base / config.density.clamp(0.25, 1.0);
+    let cheap = config.density < 0.99;
     let mut rng = Rng::new(0x6772_6970_7a65_726f);
 
     // --- Road surface sections (surface zones match the physics zones) ---
@@ -621,7 +627,7 @@ pub fn spawn_environment(
             road.transform(s, 0.0, 0.02),
             NotShadowCaster,
         ));
-        s += 12.0;
+        s += gap(12.0);
     }
     let rumble_mat = materials.add(StandardMaterial {
         base_color_texture: Some(tiled(assets, "textures/env/rumble.png", true)),
@@ -684,7 +690,7 @@ pub fn spawn_environment(
                 road.transform(s, side * (half_w + 0.5), 0.52),
             ));
         }
-        s += 8.0;
+        s += gap(8.0);
     }
     // Red/white delineator reflectors on the rail.
     let reflector_mesh = meshes.add(Cuboid::new(0.06, 0.16, 0.22));
@@ -703,7 +709,7 @@ pub fn spawn_environment(
                 NotShadowCaster,
             ));
         }
-        s += 24.0;
+        s += gap(24.0);
     }
 
     // --- Streetlights: staggered both sides, arm over the road ---
@@ -760,7 +766,7 @@ pub fn spawn_environment(
             ));
             lamp_index += 1;
         }
-        s += 36.0;
+        s += gap(36.0);
     }
     let _ = lamp_index;
 
@@ -777,7 +783,7 @@ pub fn spawn_environment(
     });
     let spawn_pine = |commands: &mut Commands, rng: &mut Rng, s: f32, lat: f32, scale: f32| {
         let mesh = rng.pick(&pine_meshes).clone();
-        commands.spawn((
+        let mut pine = commands.spawn((
             Mesh3d(mesh),
             MeshMaterial3d(pine_mat.clone()),
             road.transform_with(
@@ -788,6 +794,9 @@ pub fn spawn_environment(
                 Vec3::new(scale, scale * rng.range(0.9, 1.25), scale),
             ),
         ));
+        if cheap {
+            pine.insert(NotShadowCaster);
+        }
     };
     let mut s = s_min + 4.0;
     while s < s_max {
@@ -796,7 +805,7 @@ pub fn spawn_environment(
             let (ps, pscale) = (s + rng.range(-3.0, 3.0), rng.range(0.85, 1.35));
             spawn_pine(commands, &mut rng, ps, lat, pscale);
         }
-        s += 13.0;
+        s += gap(13.0);
     }
     let mut s = s_min + 10.0;
     while s < s_max {
@@ -807,7 +816,7 @@ pub fn spawn_environment(
                 spawn_pine(commands, &mut rng, ps, lat, pscale);
             }
         }
-        s += 19.0;
+        s += gap(19.0);
     }
 
     // --- Snow mounds / shrubs along the shoulders ---
@@ -842,7 +851,7 @@ pub fn spawn_environment(
                 ));
             }
         }
-        s += 11.0;
+        s += gap(11.0);
     }
 
     // --- Buildings: near row + hazy far skyline row, both sides ---
@@ -896,7 +905,7 @@ pub fn spawn_environment(
             MeshMaterial3d(facade[variant].clone()),
             road.transform_with(s, lat, height * 0.5 - 0.6, yaw, Vec3::new(along, height, depth)),
         ));
-        if far {
+        if far || cheap {
             building.insert(NotShadowCaster);
         }
         // Snow roof slab + occasional rooftop plant box.
@@ -940,7 +949,7 @@ pub fn spawn_environment(
                 (rng.range(45.0, 62.0), rng.range(40.0, 60.0))
             };
             spawn_building(commands, &mut rng, s, side, edge, height, false);
-            s += rng.range(34.0, 52.0);
+            s += gap(rng.range(34.0, 52.0));
         }
         // Far skyline row: taller, read through haze.
         let mut s = s_min - 40.0 + rng.range(0.0, 30.0);
@@ -948,7 +957,7 @@ pub fn spawn_environment(
             let edge = rng.range(88.0, 150.0);
             let height = rng.range(36.0, 80.0);
             spawn_building(commands, &mut rng, s, side, edge, height, true);
-            s += rng.range(48.0, 78.0);
+            s += gap(rng.range(48.0, 78.0));
         }
     }
 

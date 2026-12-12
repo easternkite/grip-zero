@@ -24,6 +24,58 @@ const ROAD_HALF_WIDTH: f32 = 6.0;
 // forward axis (+X at heading 0) so the cockpit faces down the road.
 const CAR_MODEL_YAW: f32 = std::f32::consts::FRAC_PI_2;
 
+/// Mobile performance profile (Android/iOS): no TAA/bloom/clearcoat,
+/// single 1024 shadow cascade, reduced environment density. The desktop
+/// profile (TAA, bloom, 4096x4 cascades, clearcoat) compiled so many
+/// heavy pipelines on first launch that the S25 Ultra ANR'd until the
+/// driver cache warmed up.
+const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+const LOW_POWER: bool = MOBILE || cfg!(target_arch = "wasm32");
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Screen {
+    Loading,
+    StageSelect,
+    Countdown,
+    Playing,
+    Paused,
+    Finished,
+}
+
+#[derive(Resource)]
+struct Flow {
+    screen: Screen,
+    stage: usize,
+    countdown: f32,
+    load_step: u8,
+    load_frames: u32,
+    car_loaded: bool,
+}
+
+impl Default for Flow {
+    fn default() -> Self {
+        Self { screen: Screen::Loading, stage: 0, countdown: 0.0, load_step: 0, load_frames: 0, car_loaded: false }
+    }
+}
+
+/// One playable stage. `spec_index` plugs into `specs()`; locked stages
+/// carry their planned vehicle + steering lock so the per-stage vehicle
+/// work only has to add the model/physics and flip `spec_index` to Some.
+struct StageDef {
+    title: &'static str,
+    subtitle: &'static str,
+    vehicle: &'static str,
+    steering_wheel_lock_deg: f32,
+    spec_index: Option<usize>,
+}
+
+const STAGES: [StageDef; 4] = [
+    StageDef { title: "블랙아이스 교량", subtitle: "젖은 노면부터 빙판까지", vehicle: "후륜 세단", steering_wheel_lock_deg: 540.0, spec_index: Some(0) },
+    StageDef { title: "대관령 내리막", subtitle: "빙판 내리막 제동", vehicle: "SUV", steering_wheel_lock_deg: 576.0, spec_index: None },
+    StageDef { title: "폭설 시내", subtitle: "버스 펜듈럼 잡기", vehicle: "버스", steering_wheel_lock_deg: 1080.0, spec_index: None },
+    StageDef { title: "한계령 파이널", subtitle: "트레일러 잭나이프 주의", vehicle: "트레일러", steering_wheel_lock_deg: 900.0, spec_index: None },
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Zone {
     WetAsphalt,
@@ -93,7 +145,7 @@ impl Game {
             peak_slip_deg: 0.0,
             hit_cones: vec![false; cones.len()],
             cones,
-            chase_cam: false,
+            chase_cam: true,
         }
     }
 }
@@ -111,6 +163,7 @@ struct MainCamera;
 #[derive(Component)]
 struct CarBody;
 
+#[bevy_main]
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -140,12 +193,13 @@ fn main() {
         .insert_resource(ClearColor(Color::srgb(0.55, 0.65, 0.78)))
         .insert_resource(GlobalAmbientLight { color: Color::srgb(0.75, 0.82, 0.95), brightness: 650.0, ..default() })
         .insert_resource(DirectionalLightShadowMap {
-            size: if cfg!(target_arch = "wasm32") { 2048 } else { 4096 },
+            size: if MOBILE { 1024 } else if cfg!(target_arch = "wasm32") { 2048 } else { 4096 },
         })
         .insert_resource(Game::new(0))
         .insert_resource(TouchState::default())
+        .insert_resource(Flow::default())
         .add_systems(Startup, setup)
-        .add_systems(Update, (style_car_materials, touch_input, input_and_physics, sync_car, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys).chain())
+        .add_systems(Update, (loading_step, style_car_materials, menu_input, touch_input, input_and_physics, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui).chain())
         .run();
 }
 
@@ -153,27 +207,91 @@ fn world(x: f32, y: f32) -> Vec3 {
     Vec3::new(x, 0.0, -y)
 }
 
-fn setup(
+fn setup(mut commands: Commands, assets: Res<AssetServer>) {
+    // Frame one must be cheap and present immediately: a plain camera and
+    // the loading UI only. The environment, car, HDRI skybox and touch
+    // overlay spawn over the following frames in `loading_step`, so
+    // first-launch shader/pipeline compilation and asset loading are
+    // spread out instead of blocking the main thread into an ANR
+    // (observed on Galaxy S25 Ultra: partial render + repeated
+    // "not responding" dialogs until the driver cache warmed up).
+    commands.spawn((
+        Camera3d::default(),
+        Msaa::Off,
+        Transform::from_xyz(-10.0, 4.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y),
+        MainCamera,
+    ));
+    spawn_menu_ui(&mut commands, &assets);
+    commands.spawn((
+        Text::new(""),
+        TextFont { font_size: bevy::text::FontSize::Px(56.0), ..default() },
+        TextColor(Color::srgb(1.0, 0.9, 0.3)),
+        Node { position_type: PositionType::Absolute, left: Val::Percent(32.0), top: Val::Percent(36.0), ..default() },
+        GlobalZIndex(20),
+        BannerText,
+    ));
+}
+
+/// Staged startup: one heavy step every few frames while the loading
+/// screen animates, then hand over to stage select once the car scene
+/// has loaded.
+fn loading_step(
     mut commands: Commands,
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     game: Res<Game>,
+    mut flow: ResMut<Flow>,
+    mut cameras: Query<Entity, With<MainCamera>>,
 ) {
-    // Dressed environment: road ribbons, markings, guardrails,
-    // streetlights, signs, pines, buildings and mountain backdrop, all
-    // placed in centerline coordinates (see environment.rs).
-    environment::spawn_environment(
-        &mut commands,
-        &assets,
-        &mut meshes,
-        &mut materials,
-        &environment::EnvironmentConfig {
-            road_length: ROAD_LENGTH,
-            road_half_width: ROAD_HALF_WIDTH,
-        },
-    );
+    if flow.screen != Screen::Loading {
+        return;
+    }
+    flow.load_frames += 1;
+    match flow.load_step {
+        0 if flow.load_frames >= 6 => {
+            environment::spawn_environment(
+                &mut commands,
+                &assets,
+                &mut meshes,
+                &mut materials,
+                &environment::EnvironmentConfig {
+                    road_length: ROAD_LENGTH,
+                    road_half_width: ROAD_HALF_WIDTH,
+                    density: if MOBILE { 0.55 } else if cfg!(target_arch = "wasm32") { 0.85 } else { 1.0 },
+                },
+            );
+            flow.load_step = 1;
+            flow.load_frames = 0;
+        }
+        1 if flow.load_frames >= 4 => {
+            spawn_car_and_lights(&mut commands, &assets, &mut meshes, &mut materials, &game);
+            if let Ok(camera) = cameras.single_mut() {
+                upgrade_camera(&mut commands, &assets, camera);
+            }
+            flow.load_step = 2;
+            flow.load_frames = 0;
+        }
+        2 if flow.load_frames >= 4 => {
+            spawn_touch_ui(&mut commands, &assets);
+            flow.load_step = 3;
+            flow.load_frames = 0;
+        }
+        3 if (flow.car_loaded && flow.load_frames >= 6) || flow.load_frames >= 900 => {
+            flow.screen = Screen::StageSelect;
+            info!("grip-zero: loading complete, stage select");
+        }
+        _ => {}
+    }
+}
 
+fn spawn_car_and_lights(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    game: &Game,
+) {
     // Traffic cones.
     let cone_mesh = meshes.add(Cone { radius: 0.35, height: 0.9 }.mesh().resolution(24));
     let cone_mat = materials.add(StandardMaterial {
@@ -219,11 +337,8 @@ fn setup(
                 });
         });
 
-    // Sun aligned with the HDRI sun, plus an HDRI skybox / image-based
-    // lighting pair. The cubemaps are prefiltered offline (see
-    // assets/CREDITS.md) so the same path works on WebGL2, where runtime
-    // environment-map generation and the physical atmosphere need compute
-    // shaders that are unavailable.
+    // Sun aligned with the HDRI sun. Mobile gets a single 1024 cascade
+    // with hardware filtering; desktop keeps 4096 x 4 Gaussian.
     let sun_dir = Vec3::new(0.5283, 0.7420, 0.4128).normalize();
     commands.spawn((
         DirectionalLight {
@@ -233,31 +348,30 @@ fn setup(
             ..default()
         },
         CascadeShadowConfigBuilder {
-            num_cascades: if cfg!(target_arch = "wasm32") { 1 } else { 4 },
+            num_cascades: if LOW_POWER { 1 } else { 4 },
             minimum_distance: 0.5,
-            maximum_distance: 90.0,
+            maximum_distance: if MOBILE { 60.0 } else { 90.0 },
             first_cascade_far_bound: 18.0,
             overlap_proportion: 0.2,
         }
         .build(),
         Transform::from_translation(sun_dir * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+}
+
+/// Add the HDR/skybox/post stack to the plain startup camera once the
+/// loading screen is already presenting. Mobile: FXAA only (no TAA, no
+/// bloom — both were major first-launch pipeline-compile and per-frame
+/// costs). Web: SMAA + bloom. Desktop: TAA + bloom.
+fn upgrade_camera(commands: &mut Commands, assets: &AssetServer, camera: Entity) {
     let sky_diffuse = assets.load("environment_maps/sky_diffuse_rgb9e5.ktx2");
     let sky_specular = assets.load("environment_maps/sky_specular_rgb9e5.ktx2");
-    let mut camera = commands.spawn((
-        Camera3d::default(),
+    let mut entity = commands.entity(camera);
+    entity.insert((
         Hdr,
         Exposure { ev100: 12.0 },
         Tonemapping::AcesFitted,
-        Bloom {
-            intensity: 0.08,
-            low_frequency_boost: 0.1,
-            prefilter: BloomPrefilter { threshold: 1.0, threshold_softness: 0.3 },
-            composite_mode: BloomCompositeMode::Additive,
-            ..Bloom::NATURAL
-        },
-        Msaa::Off,
-        ShadowFilteringMethod::Gaussian,
+        if LOW_POWER { ShadowFilteringMethod::Hardware2x2 } else { ShadowFilteringMethod::Gaussian },
         Skybox {
             image: Some(sky_specular.clone()),
             brightness: 3_000.0,
@@ -269,34 +383,27 @@ fn setup(
             intensity: 1_700.0,
             ..default()
         },
-        Transform::from_xyz(-10.0, 4.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y),
         DistanceFog {
-            // Bevy applies exposure inside the PBR shader before fog, so
-            // the fog colour is in exposed radiance units matching the
-            // HDRI horizon, not cd/m^2.
             color: Color::linear_rgb(0.20, 0.26, 0.36),
             falloff: FogFalloff::Exponential { density: 0.00075 },
             ..default()
         },
-        MainCamera,
     ));
-    // TAA needs storage textures / motion-vector support that WebGL2 lacks;
-    // the web build uses SMAA instead.
-    #[cfg(target_arch = "wasm32")]
-    camera.insert(bevy::anti_alias::smaa::Smaa::default());
-    #[cfg(not(target_arch = "wasm32"))]
-    camera.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
-
-    // HUD bar + mobile touch controls overlay.
-    spawn_touch_ui(&mut commands, &assets);
-    commands.spawn((
-        Text::new(""),
-        TextFont { font_size: bevy::text::FontSize::Px(56.0), ..default() },
-        TextColor(Color::srgb(1.0, 0.9, 0.3)),
-        Node { position_type: PositionType::Absolute, left: Val::Percent(32.0), top: Val::Percent(36.0), ..default() },
-        GlobalZIndex(20),
-        BannerText,
-    ));
+    if MOBILE {
+        entity.insert(bevy::anti_alias::fxaa::Fxaa::default());
+    } else {
+        entity.insert(Bloom {
+            intensity: 0.08,
+            low_frequency_boost: 0.1,
+            prefilter: BloomPrefilter { threshold: 1.0, threshold_softness: 0.3 },
+            composite_mode: BloomCompositeMode::Additive,
+            ..Bloom::NATURAL
+        });
+        #[cfg(target_arch = "wasm32")]
+        entity.insert(bevy::anti_alias::smaa::Smaa::default());
+        #[cfg(not(target_arch = "wasm32"))]
+        entity.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
+    }
 }
 
 /// Restyle the GLB's shared materials once the scene has loaded: black
@@ -305,6 +412,7 @@ fn setup(
 /// so materials are matched by their distinctive base colours / emissives.
 fn style_car_materials(
     mut done: Local<bool>,
+    mut flow: ResMut<Flow>,
     roots: Query<Entity, With<CarBody>>,
     children: Query<&Children>,
     mesh_materials: Query<&MeshMaterial3d<StandardMaterial>>,
@@ -343,7 +451,7 @@ fn style_car_materials(
             material.base_color = Color::srgb(0.012, 0.014, 0.018);
             material.metallic = 0.0;
             material.perceptual_roughness = 0.45;
-            material.clearcoat = 1.0;
+            material.clearcoat = if MOBILE { 0.0 } else { 1.0 };
             material.clearcoat_perceptual_roughness = 0.25;
             // Drop the GLB flake normal map: at this scale it reads as
             // checkerboard sparkle rather than metallic flake.
@@ -356,7 +464,7 @@ fn style_car_materials(
             material.base_color = Color::srgb(0.030, 0.032, 0.038);
             material.metallic = 0.0;
             material.perceptual_roughness = 0.30;
-            material.clearcoat = 0.8;
+            material.clearcoat = if MOBILE { 0.0 } else { 0.8 };
             material.clearcoat_perceptual_roughness = 0.25;
             material.normal_map_texture = None;
             material.occlusion_texture = None;
@@ -367,7 +475,7 @@ fn style_car_materials(
             material.base_color = Color::srgb(0.020, 0.030, 0.040);
             material.metallic = 0.0;
             material.perceptual_roughness = 0.05;
-            material.clearcoat = 1.0;
+            material.clearcoat = if MOBILE { 0.0 } else { 1.0 };
             material.clearcoat_perceptual_roughness = 0.03;
             material.emissive = LinearRgba::BLACK;
         } else if emissive.red > 0.9 && (0.2..0.35).contains(&emissive.green) && emissive.blue < 0.05 {
@@ -393,6 +501,7 @@ fn style_car_materials(
         }
     }
     *done = true;
+    flow.car_loaded = true;
 }
 
 fn input_and_physics(
@@ -400,7 +509,11 @@ fn input_and_physics(
     time: Res<Time>,
     touch: Res<TouchState>,
     mut game: ResMut<Game>,
+    mut flow: ResMut<Flow>,
 ) {
+    if flow.screen != Screen::Playing {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyC) {
         game.chase_cam = !game.chase_cam;
     }
@@ -455,6 +568,7 @@ fn input_and_physics(
         let hard = game.vehicle.vy.abs() > 4.5 || game.vehicle.speed() > 38.0 && game.vehicle.heading.sin().abs() > 0.35;
         if hard {
             game.outcome = Outcome::Crashed;
+            flow.screen = Screen::Finished;
             return;
         }
         game.vehicle.y = side * limit;
@@ -471,6 +585,7 @@ fn input_and_physics(
         if !game.hit_cones[i] && (cx - vx).hypot(cy - vy) < 1.5 {
             game.hit_cones[i] = true;
             game.outcome = Outcome::Crashed;
+            flow.screen = Screen::Finished;
         }
     }
 
@@ -483,6 +598,7 @@ fn input_and_physics(
             1
         };
         game.outcome = Outcome::Cleared(stars);
+        flow.screen = Screen::Finished;
     }
 }
 
@@ -512,7 +628,7 @@ fn chase_camera(
         // A slightly wider first-person lens keeps the wheel, instruments and
         // dashboard in frame without losing the road ahead.
         perspective.fov = if game.chase_cam { 45.0_f32.to_radians() } else { 58.0_f32.to_radians() };
-        perspective.far = 4000.0;
+        perspective.far = if MOBILE { 1600.0 } else { 4000.0 };
     }
     let car = world(v.x, v.y);
     let fwd = Vec3::new(v.heading.cos(), 0.0, -v.heading.sin());
@@ -620,33 +736,35 @@ fn update_hud(
         };
     }
     if let Ok(mut b) = banner.single_mut() {
-        **b = if touch.paused && game.outcome == Outcome::Running {
-            "PAUSED".to_string()
-        } else {
-            match game.outcome {
-                Outcome::Running => String::new(),
-                Outcome::Crashed => "ACCIDENT!  press R".to_string(),
-                Outcome::Cleared(s) => format!("CLEAR  {}  press R", "*".repeat(s as usize)),
-            }
-        };
+        **b = String::new();
+    }
+    let _ = touch;
+}
+
+fn restart_keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut flow: ResMut<Flow>, mut touch: ResMut<TouchState>) {
+    if !matches!(flow.screen, Screen::Playing | Screen::Paused | Screen::Finished) {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        { let stage = flow.stage; start_stage(&mut game, &mut flow, &mut touch, stage); }
     }
 }
 
-fn restart_keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>) {
-    let pick = if keys.just_pressed(KeyCode::Digit1) {
-        Some(0)
-    } else if keys.just_pressed(KeyCode::Digit2) {
-        Some(1)
-    } else if keys.just_pressed(KeyCode::Digit3) {
-        Some(2)
-    } else if keys.just_pressed(KeyCode::KeyR) {
-        Some(game.spec_index)
-    } else {
-        None
-    };
-    if let Some(i) = pick {
-        *game = Game::new(i);
-    }
+/// Reset the run and enter the countdown for `stage`.
+fn start_stage(game: &mut Game, flow: &mut Flow, touch: &mut TouchState, stage: usize) {
+    let Some(spec_index) = STAGES[stage].spec_index else { return };
+    let chase = game.chase_cam;
+    *game = Game::new(spec_index);
+    game.chase_cam = chase;
+    flow.stage = stage;
+    flow.screen = Screen::Countdown;
+    flow.countdown = 3.2;
+    touch.paused = false;
+    touch.steer = 0.0;
+    touch.wheel_angle_deg = 0.0;
+    touch.throttle = 0.0;
+    touch.brake = 0.0;
+    touch.pointers.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -776,10 +894,15 @@ impl Layout {
 }
 
 const MOUSE_POINTER: u64 = u64::MAX;
-/// Wheel drag angle that maps to full lock.
-const STEER_FULL_LOCK_RAD: f32 = 1.75; // ~100 degrees
-/// Visual wheel rotation at full lock.
-const WHEEL_VISUAL_DEG: f32 = 115.0;
+/// Touch drag sensitivity: 1.0 = the virtual wheel turns exactly as far
+/// as the finger travels around it, so reaching full lock takes real
+/// hand-over-hand swipes like the car (sedan 540 deg lock-to-lock).
+const STEER_DRAG_SENSITIVITY: f32 = 1.0;
+/// Max wheel turn rate while dragging (deg/s) — keeps ice corrections
+/// deliberate instead of instant.
+const WHEEL_MAX_RATE_DEG: f32 = 1080.0;
+/// Self-centering rate on release (deg/s).
+const WHEEL_SPRING_DEG: f32 = 420.0;
 
 #[derive(Resource)]
 struct TouchState {
@@ -787,12 +910,14 @@ struct TouchState {
     paused: bool,
     /// Analog steering, screen convention: -1 left .. +1 right.
     steer: f32,
+    /// Virtual steering wheel angle in degrees, clamped to the current
+    /// vehicle's lock (e.g. +/-270 for the 540 deg sedan).
+    wheel_angle_deg: f32,
+    last_pointer_angle: f32,
     throttle: f32,
     brake: f32,
     handbrake: bool,
     pointers: HashMap<u64, ControlKind>,
-    grab_angle: f32,
-    grab_steer: f32,
     layout: Layout,
 }
 
@@ -801,15 +926,15 @@ impl Default for TouchState {
         Self {
             // Web builds show the overlay immediately (mobile browsers are
             // the primary touch target); desktop reveals it on first touch.
-            visible: cfg!(target_arch = "wasm32"),
+            visible: cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
             paused: false,
             steer: 0.0,
+            wheel_angle_deg: 0.0,
+            last_pointer_angle: 0.0,
             throttle: 0.0,
             brake: 0.0,
             handbrake: false,
             pointers: HashMap::new(),
-            grab_angle: 0.0,
-            grab_steer: 0.0,
             layout: Layout::default(),
         }
     }
@@ -907,7 +1032,7 @@ fn spawn_touch_ui(commands: &mut Commands, assets: &AssetServer) {
     ));
 
     // Touch controls root (toggled by TouchState::visible).
-    let initial_visibility = if cfg!(target_arch = "wasm32") {
+    let initial_visibility = if cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -1007,22 +1132,25 @@ fn hit_test(state: &TouchState, game: &Game, pos: Vec2) -> Option<ControlKind> {
     None
 }
 
-fn pointer_press(state: &mut TouchState, game: &mut Game, id: u64, pos: Vec2) {
+fn pointer_press(state: &mut TouchState, game: &mut Game, flow: &mut Flow, id: u64, pos: Vec2) {
+    if !matches!(flow.screen, Screen::Playing | Screen::Countdown) {
+        return;
+    }
     let Some(kind) = hit_test(state, game, pos) else { return };
     match kind {
-        ControlKind::Pause => state.paused = !state.paused,
-        ControlKind::Restart => {
-            *game = Game::new(game.spec_index);
-            state.paused = false;
-            state.steer = 0.0;
+        ControlKind::Pause => {
+            if flow.screen == Screen::Playing {
+                flow.screen = Screen::Paused;
+                state.paused = true;
+            }
         }
+        ControlKind::Restart => { let stage = flow.stage; start_stage(game, flow, state, stage) },
         ControlKind::Camera => game.chase_cam = !game.chase_cam,
         ControlKind::PaddleMinus => game.vehicle.shift_down(),
         ControlKind::PaddlePlus => game.vehicle.shift_up(),
         ControlKind::Wheel => {
             let c = state.layout.wheel.center();
-            state.grab_angle = (pos.y - c.y).atan2(pos.x - c.x);
-            state.grab_steer = state.steer;
+            state.last_pointer_angle = (pos.y - c.y).atan2(pos.x - c.x);
         }
         _ => {}
     }
@@ -1037,9 +1165,20 @@ fn touch_input(
     time: Res<Time>,
     mut state: ResMut<TouchState>,
     mut game: ResMut<Game>,
+    mut flow: ResMut<Flow>,
 ) {
     if keys.just_pressed(KeyCode::KeyP) || keys.just_pressed(KeyCode::Escape) {
-        state.paused = !state.paused;
+        match flow.screen {
+            Screen::Playing => {
+                flow.screen = Screen::Paused;
+                state.paused = true;
+            }
+            Screen::Paused => {
+                flow.screen = Screen::Playing;
+                state.paused = false;
+            }
+            _ => {}
+        }
     }
     let dt = time.delta_secs().min(0.05);
     let cursor = windows.single().ok().and_then(|w| w.cursor_position());
@@ -1052,14 +1191,14 @@ fn touch_input(
             state.visible = true;
             continue;
         }
-        pointer_press(&mut state, &mut game, touch.id(), touch.position());
+        pointer_press(&mut state, &mut game, &mut flow, touch.id(), touch.position());
     }
     for touch in touches.iter_just_released().chain(touches.iter_just_canceled()) {
         state.pointers.remove(&touch.id());
     }
     if state.visible && mouse.just_pressed(MouseButton::Left) {
         if let Some(pos) = cursor {
-            pointer_press(&mut state, &mut game, MOUSE_POINTER, pos);
+            pointer_press(&mut state, &mut game, &mut flow, MOUSE_POINTER, pos);
         }
     }
     if mouse.just_released(MouseButton::Left) {
@@ -1079,7 +1218,10 @@ fn touch_input(
     // Drop pointers whose touch vanished without a release event.
     state.pointers.retain(|id, _| positions.contains_key(id));
 
-    // Steering: angle-based drag around the wheel, spring return on release.
+    // Steering: drag angle accumulates around the wheel centre so the
+    // full lock-to-lock travel (540 deg sedan, 1080 deg bus) is reachable
+    // with repeated swipes; releasing lets the wheel self-centre.
+    let half_lock = game.vehicle.spec.steering_wheel_lock_deg * 0.5;
     let wheel_pointer = state
         .pointers
         .iter()
@@ -1090,15 +1232,22 @@ fn touch_input(
             let c = state.layout.wheel.center();
             if pos.distance(c) > state.layout.wheel.width() * 0.16 {
                 let angle = (pos.y - c.y).atan2(pos.x - c.x);
-                let delta = wrap_angle(angle - state.grab_angle);
-                let target = (state.grab_steer + delta / STEER_FULL_LOCK_RAD).clamp(-1.0, 1.0);
-                // Turn-rate limit so the wheel cannot snap instantly.
-                state.steer = approach(state.steer, target, 5.0 * dt);
+                let delta_deg = wrap_angle(angle - state.last_pointer_angle).to_degrees();
+                state.last_pointer_angle = angle;
+                let target = (state.wheel_angle_deg + delta_deg * STEER_DRAG_SENSITIVITY)
+                    .clamp(-half_lock, half_lock);
+                state.wheel_angle_deg =
+                    approach(state.wheel_angle_deg, target, WHEEL_MAX_RATE_DEG * dt);
             }
         }
+    } else if keys.any_pressed([KeyCode::KeyA, KeyCode::ArrowLeft]) {
+        state.wheel_angle_deg = approach(state.wheel_angle_deg, -half_lock, WHEEL_MAX_RATE_DEG * dt);
+    } else if keys.any_pressed([KeyCode::KeyD, KeyCode::ArrowRight]) {
+        state.wheel_angle_deg = approach(state.wheel_angle_deg, half_lock, WHEEL_MAX_RATE_DEG * dt);
     } else {
-        state.steer = approach(state.steer, 0.0, 3.2 * dt);
+        state.wheel_angle_deg = approach(state.wheel_angle_deg, 0.0, WHEEL_SPRING_DEG * dt);
     }
+    state.steer = (state.wheel_angle_deg / half_lock).clamp(-1.0, 1.0);
 
     // Pedals / handbrake from whichever pointers hold those zones.
     let mut throttle_target = 0.0f32;
@@ -1124,6 +1273,7 @@ fn touch_input(
 fn layout_touch_ui(
     windows: Query<&Window, With<PrimaryWindow>>,
     game: Res<Game>,
+    flow: Res<Flow>,
     mut state: ResMut<TouchState>,
     mut controls: Query<(&ControlNode, &mut Node, &mut ImageNode, &mut UiTransform, &mut Visibility)>,
     mut fills: Query<(&FillBar, &mut Node, &mut BackgroundColor), Without<ControlNode>>,
@@ -1138,8 +1288,9 @@ fn layout_touch_ui(
     let manual = game.vehicle.mode == GearMode::Manual;
     let pressed = |kind: ControlKind| state.pointers.values().any(|k| *k == kind);
 
+    let in_game = matches!(flow.screen, Screen::Playing | Screen::Countdown);
     if let Ok(mut vis) = root.single_mut() {
-        *vis = if state.visible { Visibility::Inherited } else { Visibility::Hidden };
+        *vis = if state.visible && in_game { Visibility::Inherited } else { Visibility::Hidden };
     }
 
     for (control, mut node, mut image, mut transform, mut vis) in &mut controls {
@@ -1154,10 +1305,19 @@ fn layout_touch_ui(
         };
         transform.scale = Vec2::splat(if is_pressed && kind != ControlKind::Wheel { 0.96 } else { 1.0 });
         transform.rotation = if kind == ControlKind::Wheel {
-            Rot2::degrees(state.steer * WHEEL_VISUAL_DEG)
+            // The virtual wheel turns the car's real angle (+/-270 deg
+            // for the sedan), not a scaled hint.
+            Rot2::degrees(state.wheel_angle_deg)
         } else {
             Rot2::IDENTITY
         };
+        if kind == ControlKind::HudBar {
+            *vis = if in_game || matches!(flow.screen, Screen::Paused | Screen::Finished) {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+        }
         if matches!(kind, ControlKind::PaddleMinus | ControlKind::PaddlePlus) {
             *vis = if manual { Visibility::Inherited } else { Visibility::Hidden };
         }
@@ -1184,6 +1344,7 @@ fn layout_touch_ui(
     );
     let slip = game.vehicle.body_slip_deg().abs();
     for (fill, mut node, mut bg) in &mut fills {
+        let _ = &fill;
         let (track, value) = match fill.0 {
             FillKind::Gas => (gas_track, state.throttle),
             FillKind::Brake => (brake_track, state.brake),
@@ -1211,6 +1372,13 @@ fn layout_touch_ui(
     }
 
     for (part, mut node, mut font, mut vis) in &mut texts {
+        if !matches!(part, HudPart::Help) {
+            *vis = if in_game || matches!(flow.screen, Screen::Paused | Screen::Finished) {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+        }
         match part {
             HudPart::Speed => {
                 *node = abs_node(Rect::new(layout.hud.min.x + 30.0 * s, layout.hud.min.y + 12.0 * s, layout.hud.min.x + 190.0 * s, layout.hud.max.y));
@@ -1240,11 +1408,410 @@ fn layout_touch_ui(
             HudPart::Help => {
                 *node = abs_node(Rect::new(0.0, window.height() - 36.0 * s, window.width(), window.height() - 8.0 * s));
                 font.font_size = bevy::text::FontSize::Px(15.0 * s);
-                *vis = if state.visible { Visibility::Hidden } else { Visibility::Inherited };
+                *vis = if state.visible || !in_game { Visibility::Hidden } else { Visibility::Inherited };
             }
         }
     }
     for mut font in &mut spans {
         font.font_size = bevy::text::FontSize::Px(19.0 * s);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading / stage-select / pause / result UI (dark-glass, Korean labels).
+// The game boots into Loading, then StageSelect; gameplay only starts
+// after picking a stage and the countdown.
+// ---------------------------------------------------------------------------
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum MenuLayer {
+    Loading,
+    StageSelect,
+    Pause,
+    Result,
+    Countdown,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum MenuLabel {
+    LoadingStatus,
+    Countdown,
+    Result,
+}
+
+#[derive(Component)]
+struct LoadingBar;
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Stage(usize),
+    Resume,
+    Restart,
+    ToMenu,
+}
+
+#[derive(Component)]
+struct MenuButton(MenuAction);
+
+fn menu_text(
+    parent: &mut ChildSpawnerCommands,
+    font: &Handle<Font>,
+    text: &str,
+    size: f32,
+    color: Color,
+) {
+    parent.spawn((
+        Text::new(text),
+        TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(size), ..default() },
+        TextColor(color),
+        TextLayout { justify: Justify::Center, ..default() },
+    ));
+}
+
+fn overlay_root(layer: MenuLayer, alpha: f32) -> impl Bundle {
+    (
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            row_gap: Val::Px(18.0),
+            padding: UiRect::all(Val::Px(24.0)),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.015, 0.03, 0.06, alpha)),
+        GlobalZIndex(30),
+        layer,
+    )
+}
+
+fn action_button(
+    parent: &mut ChildSpawnerCommands,
+    font: &Handle<Font>,
+    action: MenuAction,
+    label: &str,
+    width: f32,
+) {
+    parent
+        .spawn((
+            Node {
+                width: Val::Px(width),
+                height: Val::Px(58.0),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(16.0))),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.10, 0.16, 0.24, 0.92)),
+            MenuButton(action),
+        ))
+        .observe(move |_: On<bevy::picking::events::PointerClick>,
+                       mut game: ResMut<Game>,
+                       mut flow: ResMut<Flow>,
+                       mut touch: ResMut<TouchState>| {
+            handle_menu_action(action, &mut game, &mut flow, &mut touch);
+        })
+        .with_children(|button| {
+            menu_text(button, font, label, 24.0, Color::WHITE);
+        });
+}
+
+fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
+    let font: Handle<Font> = assets.load("fonts/NotoSansKR-subset.ttf");
+    let accent = Color::srgb(0.22, 0.74, 0.97);
+    let dim = Color::srgb(0.62, 0.71, 0.78);
+
+    // Loading screen: presented on frame one, animates while the staged
+    // startup runs behind it.
+    commands
+        .spawn(overlay_root(MenuLayer::Loading, 1.0))
+        .with_children(|root| {
+            menu_text(root, &font, "GRIP ZERO", 72.0, Color::WHITE);
+            menu_text(root, &font, "빙판·눈길 극한 주행 시뮬레이터", 22.0, accent);
+            root.spawn((
+                Node {
+                    width: Val::Px(420.0),
+                    height: Val::Px(10.0),
+                    border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(5.0))),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.14)),
+            ))
+            .with_children(|track| {
+                track.spawn((
+                    Node {
+                        width: Val::Percent(4.0),
+                        height: Val::Percent(100.0),
+                        border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(5.0))),
+                        ..default()
+                    },
+                    BackgroundColor(accent),
+                    LoadingBar,
+                ));
+            });
+            root.spawn((
+                Text::new("로딩 중…"),
+                TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(20.0), ..default() },
+                TextColor(dim),
+                MenuLabel::LoadingStatus,
+            ));
+        });
+
+    // Stage select.
+    commands
+        .spawn(overlay_root(MenuLayer::StageSelect, 0.62))
+        .with_children(|root| {
+            menu_text(root, &font, "GRIP ZERO", 64.0, Color::WHITE);
+            menu_text(root, &font, "스테이지를 선택하세요", 22.0, accent);
+            root.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(16.0),
+                align_items: AlignItems::Stretch,
+                justify_content: JustifyContent::Center,
+                ..default()
+            })
+            .with_children(|row| {
+                for (i, stage) in STAGES.iter().enumerate() {
+                    let unlocked = stage.spec_index.is_some();
+                    row.spawn((
+                        Node {
+                            width: Val::Px(248.0),
+                            height: Val::Px(208.0),
+                            flex_direction: FlexDirection::Column,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::Center,
+                            row_gap: Val::Px(8.0),
+                            padding: UiRect::all(Val::Px(16.0)),
+                            border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(20.0))),
+                            ..default()
+                        },
+                        BackgroundColor(if unlocked {
+                            Color::srgba(0.08, 0.15, 0.24, 0.94)
+                        } else {
+                            Color::srgba(0.05, 0.07, 0.11, 0.88)
+                        }),
+                        MenuButton(MenuAction::Stage(i)),
+                    ))
+                    .observe(move |_: On<bevy::picking::events::PointerClick>,
+                                   mut game: ResMut<Game>,
+                                   mut flow: ResMut<Flow>,
+                                   mut touch: ResMut<TouchState>| {
+                        handle_menu_action(MenuAction::Stage(i), &mut game, &mut flow, &mut touch);
+                    })
+                    .with_children(|card| {
+                        menu_text(card, &font, &format!("스테이지 {}", i + 1), 18.0, accent);
+                        menu_text(card, &font, stage.title, 28.0, if unlocked { Color::WHITE } else { dim });
+                        menu_text(card, &font, stage.subtitle, 17.0, dim);
+                        menu_text(card, &font, stage.vehicle, 20.0, if unlocked { accent } else { dim });
+                        menu_text(
+                            card,
+                            &font,
+                            if unlocked { "시작하기" } else { "준비 중" },
+                            18.0,
+                            if unlocked { Color::srgb(0.35, 0.95, 0.55) } else { dim },
+                        );
+                    });
+                }
+            });
+            menu_text(root, &font, "터치 또는 Enter로 시작 · 조향 휠은 실제 차량 각도까지 돌아갑니다", 17.0, dim);
+        });
+
+    // Pause panel.
+    commands
+        .spawn(overlay_root(MenuLayer::Pause, 0.66))
+        .with_children(|root| {
+            menu_text(root, &font, "일시정지", 44.0, Color::WHITE);
+            action_button(root, &font, MenuAction::Resume, "계속하기", 320.0);
+            action_button(root, &font, MenuAction::Restart, "다시 시작", 320.0);
+            action_button(root, &font, MenuAction::ToMenu, "스테이지 선택", 320.0);
+        });
+
+    // Result panel.
+    commands
+        .spawn(overlay_root(MenuLayer::Result, 0.66))
+        .with_children(|root| {
+            root.spawn((
+                Text::new(""),
+                TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(40.0), ..default() },
+                TextColor(Color::WHITE),
+                TextLayout { justify: Justify::Center, ..default() },
+                MenuLabel::Result,
+            ));
+            action_button(root, &font, MenuAction::Restart, "다시 시작", 320.0);
+            action_button(root, &font, MenuAction::ToMenu, "스테이지 선택", 320.0);
+        });
+
+    // Countdown number.
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Percent(30.0),
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            GlobalZIndex(31),
+            MenuLayer::Countdown,
+        ))
+        .with_children(|root| {
+            root.spawn((
+                Text::new("3"),
+                TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(120.0), ..default() },
+                TextColor(Color::WHITE),
+                MenuLabel::Countdown,
+            ));
+        });
+}
+
+fn handle_menu_action(action: MenuAction, game: &mut Game, flow: &mut Flow, touch: &mut TouchState) {
+    match action {
+        MenuAction::Stage(i) if flow.screen == Screen::StageSelect => {
+            start_stage(game, flow, touch, i);
+        }
+        MenuAction::Resume if flow.screen == Screen::Paused => {
+            flow.screen = Screen::Playing;
+            touch.paused = false;
+        }
+        MenuAction::Restart if matches!(flow.screen, Screen::Paused | Screen::Finished) => {
+            let stage = flow.stage;
+            start_stage(game, flow, touch, stage);
+        }
+        MenuAction::ToMenu if matches!(flow.screen, Screen::Paused | Screen::Finished) => {
+            flow.screen = Screen::StageSelect;
+            touch.paused = false;
+            if let Some(spec) = STAGES[flow.stage].spec_index {
+                *game = Game::new(spec);
+            }
+            game.chase_cam = true;
+        }
+        _ => {}
+    }
+}
+
+fn menu_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    mut game: ResMut<Game>,
+    mut flow: ResMut<Flow>,
+    mut touch: ResMut<TouchState>,
+) {
+    match flow.screen {
+        Screen::StageSelect => {
+            if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
+                let stage = flow.stage;
+                start_stage(&mut game, &mut flow, &mut touch, stage);
+            }
+        }
+        Screen::Countdown => {
+            flow.countdown -= time.delta_secs();
+            if flow.countdown <= 0.0 {
+                flow.screen = Screen::Playing;
+            }
+        }
+        Screen::Finished => {
+            if keys.just_pressed(KeyCode::Enter) {
+                let stage = flow.stage;
+                start_stage(&mut game, &mut flow, &mut touch, stage);
+            } else if keys.just_pressed(KeyCode::Escape) {
+                flow.screen = Screen::StageSelect;
+                game.chase_cam = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sync_menu_ui(
+    flow: Res<Flow>,
+    game: Res<Game>,
+    time: Res<Time>,
+    mut layers: Query<(&MenuLayer, &mut Visibility)>,
+    mut labels: Query<(&MenuLabel, &mut Text)>,
+    mut bar: Query<&mut Node, With<LoadingBar>>,
+) {
+    for (layer, mut vis) in &mut layers {
+        let show = match layer {
+            MenuLayer::Loading => flow.screen == Screen::Loading,
+            MenuLayer::StageSelect => flow.screen == Screen::StageSelect,
+            MenuLayer::Pause => flow.screen == Screen::Paused,
+            MenuLayer::Result => flow.screen == Screen::Finished,
+            MenuLayer::Countdown => flow.screen == Screen::Countdown,
+        };
+        *vis = if show { Visibility::Inherited } else { Visibility::Hidden };
+    }
+    if let Ok(mut node) = bar.single_mut() {
+        // Step progress plus a gentle pulse so the bar visibly animates
+        // even while a heavy step runs between frames.
+        let base = (flow.load_step as f32 + (flow.load_frames as f32 / 24.0).min(0.9)) / 4.0;
+        let pulse = (time.elapsed_secs() * 2.2).sin() * 0.012;
+        node.width = Val::Percent(((base + pulse).clamp(0.03, 0.99)) * 100.0);
+    }
+    for (label, mut text) in &mut labels {
+        match label {
+            MenuLabel::LoadingStatus => {
+                let msg = match flow.load_step {
+                    0 => "로딩 중… 도로를 깔고 있어요",
+                    1 => "로딩 중… 차량을 불러오고 있어요",
+                    2 => "로딩 중… 조작 UI를 준비하고 있어요",
+                    _ => "로딩 중… 거의 다 됐어요",
+                };
+                if **text != msg {
+                    **text = msg.to_string();
+                }
+            }
+            MenuLabel::Countdown => {
+                let n = flow.countdown.ceil().clamp(1.0, 3.0) as i32;
+                let msg = n.to_string();
+                if **text != msg {
+                    **text = msg;
+                }
+            }
+            MenuLabel::Result => {
+                if flow.screen == Screen::Finished {
+                    let msg = match game.outcome {
+                        Outcome::Cleared(stars) => format!(
+                            "완주! {}\n기록 {:.1}초 · 레일 접촉 {}회",
+                            "★".repeat(stars as usize),
+                            game.elapsed,
+                            game.rail_touches
+                        ),
+                        Outcome::Crashed => format!(
+                            "사고 발생\n{:.0}m 지점 · 기록 {:.1}초",
+                            game.vehicle.x, game.elapsed
+                        ),
+                        Outcome::Running => String::new(),
+                    };
+                    if **text != msg {
+                        **text = msg;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Rotate the in-cockpit 3D steering wheel by the same real angle as the
+/// virtual touch wheel. GLB wheel nodes have identity transforms with
+/// geometry baked around the origin, so rotating about local Z (the
+/// column axis in Bevy space) spins the rim in place.
+fn sync_steering_wheel(
+    touch: Res<TouchState>,
+    names: Query<(Entity, &Name)>,
+    mut transforms: Query<&mut Transform>,
+) {
+    let angle = -touch.wheel_angle_deg.to_radians();
+    for (entity, name) in &names {
+        let n = name.as_str();
+        if n.starts_with("InteriorSteeringWheel") || n == "InteriorSteeringEmblem" {
+            if let Ok(mut transform) = transforms.get_mut(entity) {
+                transform.rotation = Quat::from_rotation_z(angle);
+            }
+        }
     }
 }

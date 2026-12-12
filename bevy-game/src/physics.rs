@@ -44,6 +44,9 @@ pub struct VehicleSpec {
     pub wheel_inertia: f32,
     pub max_brake_torque: f32,
     pub max_steer: f32,
+    /// Steering wheel travel lock-to-lock in degrees (sedan 540 = +/-270).
+    /// Drives the virtual touch wheel and cockpit wheel rotation.
+    pub steering_wheel_lock_deg: f32,
     pub drag_area: f32,
 }
 
@@ -68,6 +71,7 @@ impl VehicleSpec {
             wheel_inertia: 1.4,
             max_brake_torque: 2600.0,
             max_steer: 0.52,
+            steering_wheel_lock_deg: 540.0,
             drag_area: 0.62,
         }
     }
@@ -92,6 +96,7 @@ impl VehicleSpec {
             wheel_inertia: 2.2,
             max_brake_torque: 3600.0,
             max_steer: 0.5,
+            steering_wheel_lock_deg: 576.0,
             drag_area: 0.95,
         }
     }
@@ -116,6 +121,7 @@ impl VehicleSpec {
             wheel_inertia: 3.2,
             max_brake_torque: 5200.0,
             max_steer: 0.46,
+            steering_wheel_lock_deg: 720.0,
             drag_area: 1.6,
         }
     }
