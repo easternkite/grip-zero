@@ -117,6 +117,22 @@ fn main() {
             primary_window: Some(Window {
                 title: "GRIP ZERO - Bevy PBR".into(),
                 resolution: (1280, 800).into(),
+                // iOS: borderless fullscreen landscape game surface, no
+                // status bar / home indicator (orientation itself is locked
+                // to landscape in ios/GripZero/Info.plist).
+                #[cfg(target_os = "ios")]
+                mode: bevy::window::WindowMode::BorderlessFullscreen(
+                    bevy::window::MonitorSelection::Primary,
+                ),
+                #[cfg(target_os = "ios")]
+                resizable: false,
+                #[cfg(target_os = "ios")]
+                prefers_home_indicator_hidden: true,
+                #[cfg(target_os = "ios")]
+                prefers_status_bar_hidden: true,
+                #[cfg(target_os = "ios")]
+                preferred_screen_edges_deferring_system_gestures:
+                    bevy::window::ScreenEdge::Bottom,
                 ..default()
             }),
             ..default()
