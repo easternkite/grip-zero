@@ -8,7 +8,9 @@ use physics::*;
 
 const ROAD_LENGTH: f32 = 1400.0;
 const ROAD_HALF_WIDTH: f32 = 6.0;
-const CAR_MODEL_YAW: f32 = 0.0;
+// The GLB's nose points along local +Z; rotate it onto the vehicle's
+// forward axis (+X at heading 0) so the cockpit faces down the road.
+const CAR_MODEL_YAW: f32 = std::f32::consts::FRAC_PI_2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Zone {
@@ -399,21 +401,29 @@ fn sync_car(
     }
 }
 
-fn chase_camera(game: Res<Game>, mut cams: Query<&mut Transform, With<MainCamera>>, time: Res<Time>) {
+fn chase_camera(
+    game: Res<Game>,
+    mut cams: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
+    time: Res<Time>,
+) {
     let v = &game.vehicle;
-    let Ok(mut cam) = cams.single_mut() else { return };
+    let Ok((mut cam, mut projection)) = cams.single_mut() else { return };
+    if let Projection::Perspective(perspective) = &mut *projection {
+        // A slightly wider first-person lens keeps the wheel, instruments and
+        // dashboard in frame without losing the road ahead.
+        perspective.fov = if game.chase_cam { 45.0_f32.to_radians() } else { 58.0_f32.to_radians() };
+    }
     let car = world(v.x, v.y);
     let fwd = Vec3::new(v.heading.cos(), 0.0, -v.heading.sin());
     let (pos, look) = if game.chase_cam {
         // Camera follows the travel direction smoothly so slides remain readable.
         (car - fwd * 9.0 + Vec3::Y * 3.4, car + fwd * 6.0 + Vec3::Y * 0.8)
     } else {
-        // Driver eye point (0.55 m ahead of the car centre, 1.10 m up) looking
-        // 22 m down the road at road level, so the road fills the lower frame
-        // and the horizon sits just above centre. The car body is hidden in
-        // first person (see sync_car_visibility) so the windshield / interior
-        // cannot block the view.
-        (car + fwd * 0.55 + Vec3::Y * 1.10, car + fwd * 22.0)
+        // Driver eye point, just behind the GLB steering wheel (wheel centre
+        // is ~0.93 m ahead of the car centre; dashboard top is ~0.85 m high).
+        // Pitching gently down frames the instruments, wheel and dashboard
+        // along the bottom while keeping the road and horizon clear above.
+        (car + fwd * 0.18 + Vec3::Y * 1.04, car + fwd * 14.0 - Vec3::Y * 0.55)
     };
     if game.chase_cam {
         let k = (time.delta_secs() * 8.0).min(1.0);
@@ -425,9 +435,49 @@ fn chase_camera(game: Res<Game>, mut cams: Query<&mut Transform, With<MainCamera
     cam.look_at(look, Vec3::Y);
 }
 
-fn sync_car_visibility(game: Res<Game>, mut bodies: Query<&mut Visibility, With<CarBody>>) {
-    for mut vis in &mut bodies {
-        *vis = if game.chase_cam { Visibility::Inherited } else { Visibility::Hidden };
+fn is_cockpit_part(name: &str) -> bool {
+    // BodyUnderside is the GLB scene root and ancestor of every interior
+    // node, so it must stay visible for its descendants to render. The
+    // whitelist keeps the dashboard, instrument cluster, steering assembly,
+    // console/floor, pedals, door cards and bonnet, while hiding the roof,
+    // pillars, glass, seats and exterior panels that would block the road.
+    name == "BodyUnderside"
+        || name.starts_with("InteriorDash")
+        || name.starts_with("InteriorSteering")
+        || name.starts_with("InteriorPedal")
+        || name.starts_with("InteriorDoor")
+        || matches!(name, "InteriorMid" | "InteriorFloor" | "InteriorFloormats")
+        || matches!(
+            name,
+            "BodyHood" | "BodyHoodInterior01" | "BodyHoodInterior02" | "BodyHoodTopgrill"
+        )
+}
+
+fn sync_car_visibility(
+    game: Res<Game>,
+    roots: Query<Entity, With<CarBody>>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    mut visibilities: Query<&mut Visibility>,
+) {
+    let mut stack: Vec<(Entity, bool)> = roots.iter().map(|entity| (entity, true)).collect();
+    let mut parts = Vec::new();
+    while let Some((entity, is_root)) = stack.pop() {
+        let name = names.get(entity).map(|name| name.as_str().to_owned()).unwrap_or_default();
+        parts.push((entity, is_root, name));
+        if let Ok(entity_children) = children.get(entity) {
+            stack.extend(entity_children.iter().map(|child| (child, false)));
+        }
+    }
+
+    for (entity, is_root, name) in parts {
+        if let Ok(mut visibility) = visibilities.get_mut(entity) {
+            *visibility = if game.chase_cam || is_root || is_cockpit_part(&name) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+        }
     }
 }
 
