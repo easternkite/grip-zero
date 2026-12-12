@@ -9,8 +9,11 @@ use bevy::light::{
     CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, ShadowFilteringMethod,
     Skybox,
 };
+use bevy::input::touch::Touches;
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+use std::collections::HashMap;
 use physics::*;
 
 const ROAD_LENGTH: f32 = 1400.0;
@@ -100,8 +103,6 @@ struct CarTilt;
 #[derive(Component)]
 struct ConeVisual(usize);
 #[derive(Component)]
-struct HudText;
-#[derive(Component)]
 struct BannerText;
 #[derive(Component)]
 struct MainCamera;
@@ -124,8 +125,9 @@ fn main() {
             size: if cfg!(target_arch = "wasm32") { 2048 } else { 4096 },
         })
         .insert_resource(Game::new(0))
+        .insert_resource(TouchState::default())
         .add_systems(Startup, setup)
-        .add_systems(Update, (style_car_materials, input_and_physics, sync_car, chase_camera, sync_car_visibility, update_hud, restart_keys).chain())
+        .add_systems(Update, (style_car_materials, touch_input, input_and_physics, sync_car, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys).chain())
         .run();
 }
 
@@ -359,19 +361,14 @@ fn setup(
     #[cfg(not(target_arch = "wasm32"))]
     camera.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
 
-    // HUD.
-    commands.spawn((
-        Text::new(""),
-        TextFont { font_size: bevy::text::FontSize::Px(22.0), ..default() },
-        TextColor(Color::WHITE),
-        Node { position_type: PositionType::Absolute, left: Val::Px(16.0), top: Val::Px(12.0), ..default() },
-        HudText,
-    ));
+    // HUD bar + mobile touch controls overlay.
+    spawn_touch_ui(&mut commands, &assets);
     commands.spawn((
         Text::new(""),
         TextFont { font_size: bevy::text::FontSize::Px(56.0), ..default() },
         TextColor(Color::srgb(1.0, 0.9, 0.3)),
         Node { position_type: PositionType::Absolute, left: Val::Percent(32.0), top: Val::Percent(36.0), ..default() },
+        GlobalZIndex(20),
         BannerText,
     ));
 }
@@ -472,8 +469,16 @@ fn style_car_materials(
     *done = true;
 }
 
-fn input_and_physics(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut game: ResMut<Game>) {
-    if game.outcome != Outcome::Running {
+fn input_and_physics(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    touch: Res<TouchState>,
+    mut game: ResMut<Game>,
+) {
+    if keys.just_pressed(KeyCode::KeyC) {
+        game.chase_cam = !game.chase_cam;
+    }
+    if game.outcome != Outcome::Running || touch.paused {
         return;
     }
     let dt = time.delta_secs().min(0.05);
@@ -481,10 +486,19 @@ fn input_and_physics(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut game:
     let axis = |neg: &[KeyCode], pos: &[KeyCode]| {
         (pos.iter().any(|k| keys.pressed(*k)) as i32 - neg.iter().any(|k| keys.pressed(*k)) as i32) as f32
     };
-    let steer = axis(&[KeyCode::KeyA, KeyCode::ArrowLeft], &[KeyCode::KeyD, KeyCode::ArrowRight]);
-    let throttle = keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) as i32 as f32;
-    let brake = keys.any_pressed([KeyCode::KeyS, KeyCode::ArrowDown]) as i32 as f32;
-    let controls = Controls { steer: -steer, throttle, brake, handbrake: keys.pressed(KeyCode::Space) };
+    // Screen convention: +1 = steer right. Keyboard takes precedence while
+    // held; otherwise the analog touch wheel value is used. Physics steer
+    // is +1 = left, hence the negation (same as the original keyboard path).
+    let kb_steer = axis(&[KeyCode::KeyA, KeyCode::ArrowLeft], &[KeyCode::KeyD, KeyCode::ArrowRight]);
+    let steer_screen = if kb_steer != 0.0 { kb_steer } else { touch.steer };
+    let kb_throttle = keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) as i32 as f32;
+    let kb_brake = keys.any_pressed([KeyCode::KeyS, KeyCode::ArrowDown]) as i32 as f32;
+    let controls = Controls {
+        steer: -steer_screen,
+        throttle: kb_throttle.max(touch.throttle),
+        brake: kb_brake.max(touch.brake),
+        handbrake: keys.pressed(KeyCode::Space) || touch.handbrake,
+    };
 
     if keys.just_pressed(KeyCode::KeyE) {
         game.vehicle.shift_up();
@@ -500,9 +514,6 @@ fn input_and_physics(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut game:
     }
     if keys.just_pressed(KeyCode::KeyV) {
         game.vehicle.selector = if game.vehicle.selector == Selector::Reverse { Selector::Drive } else { Selector::Reverse };
-    }
-    if keys.just_pressed(KeyCode::KeyC) {
-        game.chase_cam = !game.chase_cam;
     }
 
     game.vehicle.step(controls, &surface_at, dt);
@@ -646,8 +657,9 @@ fn sync_car_visibility(
 
 fn update_hud(
     game: Res<Game>,
-    mut hud: Query<&mut Text, (With<HudText>, Without<BannerText>)>,
-    mut banner: Query<&mut Text, (With<BannerText>, Without<HudText>)>,
+    touch: Res<TouchState>,
+    mut parts: Query<(&HudPart, &mut Text)>,
+    mut banner: Query<&mut Text, (With<BannerText>, Without<HudPart>)>,
 ) {
     let v = &game.vehicle;
     let zone = Zone::at(v.x).surface();
@@ -658,32 +670,37 @@ fn update_hud(
         Selector::Drive => format!("D{}", v.gear),
     };
     let w = &v.wheels;
-    let bar = |u: f32| "#".repeat((u * 8.0).round().clamp(0.0, 10.0) as usize);
-    if let Ok(mut t) = hud.single_mut() {
-        **t = format!(
-            "{}\n{:>3.0} km/h   {}  [{}]   {:>4.0} rpm\nSURFACE {} (mu {:.2})   SLIP {:>4.1} deg\nGRIP  FL {:<10} FR {:<10}\n      RL {:<10} RR {:<10}\nLEFT {:>5.0} m   TIME {:>5.1}s   RAIL {}\n\nW/S gas/brake  A/D steer  Space handbrake\nM auto/manual  Q/E shift  N neutral  V reverse  C chase view  R restart  1/2/3 car",
-            v.spec.name,
-            v.speed_kmh(),
-            gear,
-            match v.mode { GearMode::Auto => "AUTO", GearMode::Manual => "MANUAL" },
-            v.rpm,
-            zone.name,
-            zone.mu,
-            v.body_slip_deg(),
-            bar(w[FL].usage),
-            bar(w[FR].usage),
-            bar(w[RL].usage),
-            bar(w[RR].usage),
-            (ROAD_LENGTH - v.x).max(0.0),
-            game.elapsed,
-            game.rail_touches,
-        );
+    for (part, mut text) in &mut parts {
+        **text = match part {
+            HudPart::Speed => format!("{:.0}", v.speed_kmh()),
+            HudPart::Gear => gear.clone(),
+            HudPart::Rpm => format!("{:.0}", v.rpm),
+            HudPart::Info => format!(
+                "{} | {} mu {:.2} | SLIP {:+.1} | GRIP {:02.0} {:02.0} {:02.0} {:02.0} | {:.0} m | {:.1} s | RAIL {}",
+                v.spec.name,
+                zone.name,
+                zone.mu,
+                v.body_slip_deg(),
+                w[FL].usage * 100.0,
+                w[FR].usage * 100.0,
+                w[RL].usage * 100.0,
+                w[RR].usage * 100.0,
+                (ROAD_LENGTH - v.x).max(0.0),
+                game.elapsed,
+                game.rail_touches,
+            ),
+            HudPart::Help => continue,
+        };
     }
     if let Ok(mut b) = banner.single_mut() {
-        **b = match game.outcome {
-            Outcome::Running => String::new(),
-            Outcome::Crashed => "ACCIDENT!  press R".to_string(),
-            Outcome::Cleared(s) => format!("CLEAR  {}  press R", "*".repeat(s as usize)),
+        **b = if touch.paused && game.outcome == Outcome::Running {
+            "PAUSED".to_string()
+        } else {
+            match game.outcome {
+                Outcome::Running => String::new(),
+                Outcome::Crashed => "ACCIDENT!  press R".to_string(),
+                Outcome::Cleared(s) => format!("CLEAR  {}  press R", "*".repeat(s as usize)),
+            }
         };
     }
 }
@@ -702,5 +719,605 @@ fn restart_keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>) {
     };
     if let Some(i) = pick {
         *game = Game::new(i);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mobile touch controls overlay.
+//
+// Layout and assets follow the approved design: realistic virtual steering
+// wheel (bottom-left), machined-aluminum accelerator/brake pedals with
+// analog fill bars and an amber-grip handbrake lever (bottom-right),
+// dark-glass gear paddles on the screen edges (manual mode only),
+// top-center glass HUD bar, and round glass icon buttons in the top
+// corners. Icon-only controls, no text labels on the controls themselves.
+// Assets in assets/ui/ are self-made vector art rendered to PNG.
+//
+// Input model: multi-touch tracked per control zone (steering + throttle +
+// brake can be held simultaneously), feeding the same analog `Controls`
+// struct as the keyboard. Mouse drag is supported as a fallback so the
+// overlay can be exercised on desktop/web. The overlay shows by default on
+// web builds and after the first touch elsewhere; keyboard driving always
+// works alongside it.
+// ---------------------------------------------------------------------------
+
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+enum ControlKind {
+    Wheel,
+    Gas,
+    Brake,
+    Handbrake,
+    PaddleMinus,
+    PaddlePlus,
+    Pause,
+    Restart,
+    Camera,
+    HudBar,
+}
+
+#[derive(Component)]
+struct ControlNode(ControlKind);
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum FillKind {
+    Gas,
+    Brake,
+    Slip,
+    SlipTrack,
+}
+
+#[derive(Component)]
+struct FillBar(FillKind);
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum HudPart {
+    Speed,
+    Gear,
+    Rpm,
+    Info,
+    Help,
+}
+
+#[derive(Component)]
+struct TouchRoot;
+
+/// Control rectangles in logical window pixels, recomputed on resize so the
+/// rendered nodes and the touch zones always agree.
+#[derive(Clone, Copy)]
+struct Layout {
+    scale: f32,
+    wheel: Rect,
+    gas: Rect,
+    brake: Rect,
+    handbrake: Rect,
+    paddle_minus: Rect,
+    paddle_plus: Rect,
+    pause: Rect,
+    restart: Rect,
+    camera: Rect,
+    hud: Rect,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self::compute(1280.0, 800.0)
+    }
+}
+
+impl Layout {
+    /// Reference layout is authored at 1280x800 (landscape). Controls anchor
+    /// to their nearest screen edges so wider/taller windows keep thumbs in
+    /// the corners and the road view clear in the middle.
+    fn compute(w: f32, h: f32) -> Self {
+        let s = (h / 800.0).min(w / 1280.0).clamp(0.45, 1.8);
+        let place = |rx: f32, ry: f32, rw: f32, rh: f32, right: bool, bottom: bool| {
+            let (ww, hh) = (rw * s, rh * s);
+            let x = if right { w - (1280.0 - (rx + rw)) * s - ww } else { rx * s };
+            let y = if bottom { h - (800.0 - (ry + rh)) * s - hh } else { ry * s };
+            Rect::new(x, y, x + ww, y + hh)
+        };
+        let hud_w = 430.0 * s;
+        Self {
+            scale: s,
+            wheel: place(39.0, 416.0, 352.0, 352.0, false, true),
+            gas: place(1062.0, 450.0, 176.0, 322.0, true, true),
+            brake: place(872.0, 551.0, 176.0, 221.0, true, true),
+            handbrake: place(852.0, 408.0, 220.0, 140.0, true, true),
+            paddle_minus: place(16.0, 285.0, 86.0, 142.0, false, false),
+            paddle_plus: place(1178.0, 285.0, 86.0, 142.0, true, false),
+            pause: place(22.0, 21.0, 68.0, 68.0, false, false),
+            restart: place(1110.0, 21.0, 68.0, 68.0, true, false),
+            camera: place(1190.0, 21.0, 68.0, 68.0, true, false),
+            hud: Rect::new((w - hud_w) * 0.5, 18.0 * s, (w + hud_w) * 0.5, 90.0 * s),
+        }
+    }
+
+    fn rect(&self, kind: ControlKind) -> Rect {
+        match kind {
+            ControlKind::Wheel => self.wheel,
+            ControlKind::Gas => self.gas,
+            ControlKind::Brake => self.brake,
+            ControlKind::Handbrake => self.handbrake,
+            ControlKind::PaddleMinus => self.paddle_minus,
+            ControlKind::PaddlePlus => self.paddle_plus,
+            ControlKind::Pause => self.pause,
+            ControlKind::Restart => self.restart,
+            ControlKind::Camera => self.camera,
+            ControlKind::HudBar => self.hud,
+        }
+    }
+}
+
+const MOUSE_POINTER: u64 = u64::MAX;
+/// Wheel drag angle that maps to full lock.
+const STEER_FULL_LOCK_RAD: f32 = 1.75; // ~100 degrees
+/// Visual wheel rotation at full lock.
+const WHEEL_VISUAL_DEG: f32 = 115.0;
+
+#[derive(Resource)]
+struct TouchState {
+    visible: bool,
+    paused: bool,
+    /// Analog steering, screen convention: -1 left .. +1 right.
+    steer: f32,
+    throttle: f32,
+    brake: f32,
+    handbrake: bool,
+    pointers: HashMap<u64, ControlKind>,
+    grab_angle: f32,
+    grab_steer: f32,
+    layout: Layout,
+}
+
+impl Default for TouchState {
+    fn default() -> Self {
+        Self {
+            // Web builds show the overlay immediately (mobile browsers are
+            // the primary touch target); desktop reveals it on first touch.
+            visible: cfg!(target_arch = "wasm32"),
+            paused: false,
+            steer: 0.0,
+            throttle: 0.0,
+            brake: 0.0,
+            handbrake: false,
+            pointers: HashMap::new(),
+            grab_angle: 0.0,
+            grab_steer: 0.0,
+            layout: Layout::default(),
+        }
+    }
+}
+
+fn abs_node(rect: Rect) -> Node {
+    Node {
+        position_type: PositionType::Absolute,
+        left: Val::Px(rect.min.x),
+        top: Val::Px(rect.min.y),
+        width: Val::Px(rect.width()),
+        height: Val::Px(rect.height()),
+        ..default()
+    }
+}
+
+fn rounded_node(rect: Rect, radius: f32) -> Node {
+    Node {
+        border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(radius))),
+        ..abs_node(rect)
+    }
+}
+
+fn spawn_touch_ui(commands: &mut Commands, assets: &AssetServer) {
+    let img = |name: &str| ImageNode::new(assets.load(format!("ui/{name}.png")));
+    let layout = Layout::default();
+    let accent = Color::srgb(0.22, 0.74, 0.97);
+    let unit = Color::srgb(0.62, 0.71, 0.78);
+
+    // Top-center glass HUD bar (always visible) with speed / gear / rpm and
+    // a slip bar, plus a compact surface/grip info chip underneath.
+    commands.spawn((
+        abs_node(layout.hud),
+        img("hud_bar"),
+        ControlNode(ControlKind::HudBar),
+        GlobalZIndex(10),
+    ));
+    let hud_text = |commands: &mut Commands, part: HudPart, justify: Justify, color: Color, unit_label: Option<&str>| {
+        let mut entity = commands.spawn((
+            Text::new(""),
+            TextFont { font_size: bevy::text::FontSize::Px(34.0), ..default() },
+            TextColor(color),
+            TextLayout { justify, ..default() },
+            abs_node(layout.hud),
+            GlobalZIndex(11),
+            part,
+        ));
+        if let Some(label) = unit_label {
+            entity.with_children(|parent| {
+                parent.spawn((
+                    TextSpan::new(label),
+                    TextFont { font_size: bevy::text::FontSize::Px(19.0), ..default() },
+                    TextColor(unit),
+                ));
+            });
+        }
+    };
+    hud_text(commands, HudPart::Speed, Justify::Left, Color::WHITE, Some(" km/h"));
+    hud_text(commands, HudPart::Gear, Justify::Center, accent, None);
+    hud_text(commands, HudPart::Rpm, Justify::Right, Color::WHITE, Some(" rpm"));
+    commands.spawn((
+        rounded_node(layout.hud, 6.0),
+        BackgroundColor(Color::srgba(0.12, 0.20, 0.30, 0.70)),
+        FillBar(FillKind::SlipTrack),
+        GlobalZIndex(11),
+    ));
+    commands.spawn((
+        rounded_node(layout.hud, 6.0),
+        BackgroundColor(accent),
+        FillBar(FillKind::Slip),
+        GlobalZIndex(12),
+    ));
+    commands.spawn((
+        Text::new(""),
+        TextFont { font_size: bevy::text::FontSize::Px(16.0), ..default() },
+        TextColor(Color::srgb(0.85, 0.90, 0.96)),
+        TextLayout { justify: Justify::Center, ..default() },
+        Node {
+            padding: UiRect::all(Val::Px(5.0)),
+            ..rounded_node(layout.hud, 10.0)
+        },
+        BackgroundColor(Color::srgba(0.04, 0.06, 0.10, 0.55)),
+        GlobalZIndex(11),
+        HudPart::Info,
+    ));
+    // Keyboard help, shown only while the touch overlay is hidden.
+    commands.spawn((
+        Text::new("W/S gas/brake   A/D steer   Space handbrake   M auto/manual   Q/E shift   C camera   R restart   1/2/3 car"),
+        TextFont { font_size: bevy::text::FontSize::Px(15.0), ..default() },
+        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.75)),
+        TextLayout { justify: Justify::Center, ..default() },
+        abs_node(layout.hud),
+        GlobalZIndex(11),
+        HudPart::Help,
+    ));
+
+    // Touch controls root (toggled by TouchState::visible).
+    let initial_visibility = if cfg!(target_arch = "wasm32") {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            GlobalZIndex(10),
+            initial_visibility,
+            TouchRoot,
+        ))
+        .with_children(|root| {
+            let control = |root: &mut ChildSpawnerCommands, kind: ControlKind, name: &str| {
+                root.spawn((
+                    abs_node(layout.rect(kind)),
+                    img(name),
+                    UiTransform::default(),
+                    ControlNode(kind),
+                ));
+            };
+            control(root, ControlKind::Wheel, "wheel");
+            control(root, ControlKind::Gas, "pedal_gas");
+            control(root, ControlKind::Brake, "pedal_brake");
+            control(root, ControlKind::Handbrake, "handbrake");
+            control(root, ControlKind::PaddleMinus, "paddle_minus");
+            control(root, ControlKind::PaddlePlus, "paddle_plus");
+            control(root, ControlKind::Pause, "btn_pause");
+            control(root, ControlKind::Restart, "btn_restart");
+            control(root, ControlKind::Camera, "btn_camera");
+            // Analog fill bars sitting in the tracks baked into the pedal art.
+            root.spawn((
+                rounded_node(layout.gas, 7.0),
+                BackgroundColor(Color::srgb(0.13, 0.83, 0.35)),
+                FillBar(FillKind::Gas),
+            ));
+            root.spawn((
+                rounded_node(layout.brake, 7.0),
+                BackgroundColor(Color::srgb(0.94, 0.27, 0.27)),
+                FillBar(FillKind::Brake),
+            ));
+        });
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let mut a = a % std::f32::consts::TAU;
+    if a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    } else if a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+fn approach(current: f32, target: f32, max_delta: f32) -> f32 {
+    current + (target - current).clamp(-max_delta, max_delta)
+}
+
+/// Analog pedal value from touch height inside the pedal zone: touching
+/// higher presses harder, with small dead zones at both ends.
+fn pedal_value(rect: Rect, pos: Vec2) -> f32 {
+    let v = (rect.max.y - pos.y) / rect.height().max(1.0);
+    ((v - 0.06) / 0.86).clamp(0.0, 1.0)
+}
+
+fn hit_test(state: &TouchState, game: &Game, pos: Vec2) -> Option<ControlKind> {
+    let layout = &state.layout;
+    let manual = game.vehicle.mode == GearMode::Manual;
+    let order = [
+        ControlKind::Pause,
+        ControlKind::Restart,
+        ControlKind::Camera,
+        ControlKind::PaddleMinus,
+        ControlKind::PaddlePlus,
+        ControlKind::Handbrake,
+        ControlKind::Gas,
+        ControlKind::Brake,
+    ];
+    for kind in order {
+        if matches!(kind, ControlKind::PaddleMinus | ControlKind::PaddlePlus) && !manual {
+            continue;
+        }
+        if layout.rect(kind).contains(pos) {
+            return Some(kind);
+        }
+    }
+    let wheel = layout.wheel;
+    if pos.distance(wheel.center()) <= wheel.width() * 0.54 {
+        return Some(ControlKind::Wheel);
+    }
+    None
+}
+
+fn pointer_press(state: &mut TouchState, game: &mut Game, id: u64, pos: Vec2) {
+    let Some(kind) = hit_test(state, game, pos) else { return };
+    match kind {
+        ControlKind::Pause => state.paused = !state.paused,
+        ControlKind::Restart => {
+            *game = Game::new(game.spec_index);
+            state.paused = false;
+            state.steer = 0.0;
+        }
+        ControlKind::Camera => game.chase_cam = !game.chase_cam,
+        ControlKind::PaddleMinus => game.vehicle.shift_down(),
+        ControlKind::PaddlePlus => game.vehicle.shift_up(),
+        ControlKind::Wheel => {
+            let c = state.layout.wheel.center();
+            state.grab_angle = (pos.y - c.y).atan2(pos.x - c.x);
+            state.grab_steer = state.steer;
+        }
+        _ => {}
+    }
+    state.pointers.insert(id, kind);
+}
+
+fn touch_input(
+    touches: Res<Touches>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    time: Res<Time>,
+    mut state: ResMut<TouchState>,
+    mut game: ResMut<Game>,
+) {
+    if keys.just_pressed(KeyCode::KeyP) || keys.just_pressed(KeyCode::Escape) {
+        state.paused = !state.paused;
+    }
+    let dt = time.delta_secs().min(0.05);
+    let cursor = windows.single().ok().and_then(|w| w.cursor_position());
+
+    // Pointer press / release bookkeeping (touch + mouse fallback).
+    for touch in touches.iter_just_pressed() {
+        if !state.visible {
+            // First touch only reveals the overlay; it must not also
+            // trigger whatever control happens to be under the finger.
+            state.visible = true;
+            continue;
+        }
+        pointer_press(&mut state, &mut game, touch.id(), touch.position());
+    }
+    for touch in touches.iter_just_released().chain(touches.iter_just_canceled()) {
+        state.pointers.remove(&touch.id());
+    }
+    if state.visible && mouse.just_pressed(MouseButton::Left) {
+        if let Some(pos) = cursor {
+            pointer_press(&mut state, &mut game, MOUSE_POINTER, pos);
+        }
+    }
+    if mouse.just_released(MouseButton::Left) {
+        state.pointers.remove(&MOUSE_POINTER);
+    }
+
+    // Current position of every tracked pointer.
+    let mut positions: HashMap<u64, Vec2> = HashMap::new();
+    for touch in touches.iter() {
+        positions.insert(touch.id(), touch.position());
+    }
+    if mouse.pressed(MouseButton::Left) {
+        if let Some(pos) = cursor {
+            positions.insert(MOUSE_POINTER, pos);
+        }
+    }
+    // Drop pointers whose touch vanished without a release event.
+    state.pointers.retain(|id, _| positions.contains_key(id));
+
+    // Steering: angle-based drag around the wheel, spring return on release.
+    let wheel_pointer = state
+        .pointers
+        .iter()
+        .find(|(_, kind)| **kind == ControlKind::Wheel)
+        .map(|(id, _)| *id);
+    if let Some(id) = wheel_pointer {
+        if let Some(pos) = positions.get(&id) {
+            let c = state.layout.wheel.center();
+            if pos.distance(c) > state.layout.wheel.width() * 0.16 {
+                let angle = (pos.y - c.y).atan2(pos.x - c.x);
+                let delta = wrap_angle(angle - state.grab_angle);
+                let target = (state.grab_steer + delta / STEER_FULL_LOCK_RAD).clamp(-1.0, 1.0);
+                // Turn-rate limit so the wheel cannot snap instantly.
+                state.steer = approach(state.steer, target, 5.0 * dt);
+            }
+        }
+    } else {
+        state.steer = approach(state.steer, 0.0, 3.2 * dt);
+    }
+
+    // Pedals / handbrake from whichever pointers hold those zones.
+    let mut throttle_target = 0.0f32;
+    let mut brake_target = 0.0f32;
+    let mut handbrake = false;
+    for (id, kind) in &state.pointers {
+        let Some(pos) = positions.get(id) else { continue };
+        match kind {
+            ControlKind::Gas => throttle_target = throttle_target.max(pedal_value(state.layout.gas, *pos)),
+            ControlKind::Brake => brake_target = brake_target.max(pedal_value(state.layout.brake, *pos)),
+            ControlKind::Handbrake => handbrake = true,
+            _ => {}
+        }
+    }
+    state.throttle = approach(state.throttle, throttle_target, 14.0 * dt);
+    state.brake = approach(state.brake, brake_target, 14.0 * dt);
+    state.handbrake = handbrake;
+}
+
+/// Position/scale every overlay node from the current window size and
+/// reflect live input state (wheel rotation, fill bars, pressed states).
+#[allow(clippy::too_many_arguments)]
+fn layout_touch_ui(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    game: Res<Game>,
+    mut state: ResMut<TouchState>,
+    mut controls: Query<(&ControlNode, &mut Node, &mut ImageNode, &mut UiTransform, &mut Visibility)>,
+    mut fills: Query<(&FillBar, &mut Node, &mut BackgroundColor), Without<ControlNode>>,
+    mut texts: Query<(&HudPart, &mut Node, &mut TextFont, &mut Visibility), (Without<ControlNode>, Without<FillBar>)>,
+    mut spans: Query<&mut TextFont, (With<TextSpan>, Without<HudPart>)>,
+    mut root: Query<&mut Visibility, (With<TouchRoot>, Without<ControlNode>, Without<HudPart>)>,
+) {
+    let Ok(window) = windows.single() else { return };
+    let layout = Layout::compute(window.width(), window.height());
+    state.layout = layout;
+    let s = layout.scale;
+    let manual = game.vehicle.mode == GearMode::Manual;
+    let pressed = |kind: ControlKind| state.pointers.values().any(|k| *k == kind);
+
+    if let Ok(mut vis) = root.single_mut() {
+        *vis = if state.visible { Visibility::Inherited } else { Visibility::Hidden };
+    }
+
+    for (control, mut node, mut image, mut transform, mut vis) in &mut controls {
+        let kind = control.0;
+        let rect = layout.rect(kind);
+        *node = abs_node(rect);
+        let is_pressed = pressed(kind);
+        image.color = if is_pressed {
+            Color::srgb(1.22, 1.22, 1.26)
+        } else {
+            Color::WHITE
+        };
+        transform.scale = Vec2::splat(if is_pressed && kind != ControlKind::Wheel { 0.96 } else { 1.0 });
+        transform.rotation = if kind == ControlKind::Wheel {
+            Rot2::degrees(state.steer * WHEEL_VISUAL_DEG)
+        } else {
+            Rot2::IDENTITY
+        };
+        if matches!(kind, ControlKind::PaddleMinus | ControlKind::PaddlePlus) {
+            *vis = if manual { Visibility::Inherited } else { Visibility::Hidden };
+        }
+    }
+
+    // Fill bars: pedal tracks baked into the art, slip bar inside the HUD.
+    let gas_track = Rect::new(
+        layout.gas.min.x + layout.gas.width() * 0.224,
+        layout.gas.min.y + layout.gas.height() * 0.900,
+        layout.gas.min.x + layout.gas.width() * 0.776,
+        layout.gas.min.y + layout.gas.height() * 0.924,
+    );
+    let brake_track = Rect::new(
+        layout.brake.min.x + layout.brake.width() * 0.233,
+        layout.brake.min.y + layout.brake.height() * 0.870,
+        layout.brake.min.x + layout.brake.width() * 0.767,
+        layout.brake.min.y + layout.brake.height() * 0.902,
+    );
+    let slip_track = Rect::new(
+        layout.hud.min.x + 64.0 * s,
+        layout.hud.max.y - 17.0 * s,
+        layout.hud.max.x - 64.0 * s,
+        layout.hud.max.y - 11.0 * s,
+    );
+    let slip = game.vehicle.body_slip_deg().abs();
+    for (fill, mut node, mut bg) in &mut fills {
+        let (track, value) = match fill.0 {
+            FillKind::Gas => (gas_track, state.throttle),
+            FillKind::Brake => (brake_track, state.brake),
+            FillKind::Slip => (slip_track, (slip / 22.0).clamp(0.0, 1.0)),
+            FillKind::SlipTrack => (slip_track, 1.0),
+        };
+        *node = rounded_node(
+            Rect::new(
+                track.min.x,
+                track.min.y,
+                track.min.x + track.width() * value,
+                track.max.y,
+            ),
+            6.0 * s,
+        );
+        if fill.0 == FillKind::Slip {
+            bg.0 = if slip > 20.0 {
+                Color::srgb(0.94, 0.27, 0.27)
+            } else if slip > 12.0 {
+                Color::srgb(0.98, 0.65, 0.10)
+            } else {
+                Color::srgb(0.22, 0.74, 0.97)
+            };
+        }
+    }
+
+    for (part, mut node, mut font, mut vis) in &mut texts {
+        match part {
+            HudPart::Speed => {
+                *node = abs_node(Rect::new(layout.hud.min.x + 30.0 * s, layout.hud.min.y + 12.0 * s, layout.hud.min.x + 190.0 * s, layout.hud.max.y));
+                font.font_size = bevy::text::FontSize::Px(34.0 * s);
+            }
+            HudPart::Gear => {
+                let cx = layout.hud.center().x;
+                *node = abs_node(Rect::new(cx - 45.0 * s, layout.hud.min.y + 10.0 * s, cx + 45.0 * s, layout.hud.max.y));
+                font.font_size = bevy::text::FontSize::Px(37.0 * s);
+            }
+            HudPart::Rpm => {
+                *node = abs_node(Rect::new(layout.hud.max.x - 200.0 * s, layout.hud.min.y + 12.0 * s, layout.hud.max.x - 30.0 * s, layout.hud.max.y));
+                font.font_size = bevy::text::FontSize::Px(34.0 * s);
+            }
+            HudPart::Info => {
+                let w = 920.0 * s;
+                let cx = layout.hud.center().x;
+                *node = Node {
+                    padding: UiRect::all(Val::Px(5.0 * s)),
+                    ..rounded_node(
+                        Rect::new(cx - w * 0.5, layout.hud.max.y + 8.0 * s, cx + w * 0.5, layout.hud.max.y + 40.0 * s),
+                        10.0 * s,
+                    )
+                };
+                font.font_size = bevy::text::FontSize::Px(15.0 * s);
+            }
+            HudPart::Help => {
+                *node = abs_node(Rect::new(0.0, window.height() - 36.0 * s, window.width(), window.height() - 8.0 * s));
+                font.font_size = bevy::text::FontSize::Px(15.0 * s);
+                *vis = if state.visible { Visibility::Hidden } else { Visibility::Inherited };
+            }
+        }
+    }
+    for mut font in &mut spans {
+        font.font_size = bevy::text::FontSize::Px(19.0 * s);
     }
 }
