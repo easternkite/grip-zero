@@ -179,6 +179,7 @@ struct Game {
     outcome: Outcome,
     elapsed: f32,
     rail_touches: u32,
+    top_speed_kmh: f32,
     peak_slip_deg: f32,
     cones: Vec<(f32, f32)>,
     hit_cones: Vec<bool>,
@@ -198,6 +199,7 @@ impl Game {
             outcome: Outcome::Running,
             elapsed: 0.0,
             rail_touches: 0,
+            top_speed_kmh: 0.0,
             peak_slip_deg: 0.0,
             hit_cones: vec![false; cones.len()],
             cones,
@@ -790,6 +792,7 @@ fn input_and_physics(
 
     game.vehicle.step_hz(controls, &surface_at, dt, if MOBILE { MOBILE_PHYSICS_HZ } else { DESKTOP_PHYSICS_HZ });
     game.elapsed += dt;
+    game.top_speed_kmh = game.top_speed_kmh.max(game.vehicle.speed_kmh());
     let slip = game.vehicle.body_slip_deg().abs();
     game.peak_slip_deg = game.peak_slip_deg.max(slip);
 
@@ -1078,8 +1081,8 @@ struct ControlNode(ControlKind);
 enum FillKind {
     Gas,
     Brake,
-    Slip,
-    SlipTrack,
+    Rpm,
+    RpmTrack,
 }
 
 #[derive(Component)]
@@ -1096,6 +1099,11 @@ enum HudPart {
 
 #[derive(Component)]
 struct TouchRoot;
+
+/// Marker for the HUD unit spans (" km/h" / " rpm") so the layout pass
+/// only rescales those TextSpans, not menu wordmark spans.
+#[derive(Component)]
+struct HudUnit;
 
 /// Control rectangles in logical window pixels, recomputed on resize so the
 /// rendered nodes and the touch zones always agree.
@@ -1232,21 +1240,24 @@ fn rounded_node(rect: Rect, radius: f32) -> Node {
 fn spawn_touch_ui(commands: &mut Commands, assets: &AssetServer) {
     let img = |name: &str| ImageNode::new(assets.load(format!("ui/{name}.png")));
     let layout = Layout::default();
-    let accent = Color::srgb(0.22, 0.74, 0.97);
+    let bold: Handle<Font> = assets.load("fonts/NotoSansKR-bold-subset.ttf");
     let unit = Color::srgb(0.62, 0.71, 0.78);
 
-    // Top-center glass HUD bar (always visible) with speed / gear / rpm and
-    // a slip bar, plus a compact surface/grip info chip underneath.
+    // Top-center glass HUD pill (concept 03/05) with speed / gear (accent)
+    // / rpm and a thin rpm bar, plus a compact surface/grip info chip
+    // underneath. The pill art is the approved glass bar; a soft accent
+    // box shadow simulates the concept glow.
     commands.spawn((
-        abs_node(layout.hud),
+        rounded_node(layout.hud, 36.0),
         img("hud_bar"),
+        BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.30), Val::Px(0.0), Val::Px(0.0), Val::Px(0.0), Val::Px(20.0)),
         ControlNode(ControlKind::HudBar),
         GlobalZIndex(10),
     ));
     let hud_text = |commands: &mut Commands, part: HudPart, justify: Justify, color: Color, unit_label: Option<&str>| {
         let mut entity = commands.spawn((
             Text::new(""),
-            TextFont { font_size: bevy::text::FontSize::Px(34.0), ..default() },
+            TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(34.0), ..default() },
             TextColor(color),
             TextLayout { justify, ..default() },
             abs_node(layout.hud),
@@ -1257,25 +1268,26 @@ fn spawn_touch_ui(commands: &mut Commands, assets: &AssetServer) {
             entity.with_children(|parent| {
                 parent.spawn((
                     TextSpan::new(label),
-                    TextFont { font_size: bevy::text::FontSize::Px(19.0), ..default() },
+                    TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(19.0), ..default() },
                     TextColor(unit),
+                    HudUnit,
                 ));
             });
         }
     };
     hud_text(commands, HudPart::Speed, Justify::Left, Color::WHITE, Some(" km/h"));
-    hud_text(commands, HudPart::Gear, Justify::Center, accent, None);
+    hud_text(commands, HudPart::Gear, Justify::Center, ACCENT, None);
     hud_text(commands, HudPart::Rpm, Justify::Right, Color::WHITE, Some(" rpm"));
     commands.spawn((
         rounded_node(layout.hud, 6.0),
         BackgroundColor(Color::srgba(0.12, 0.20, 0.30, 0.70)),
-        FillBar(FillKind::SlipTrack),
+        FillBar(FillKind::RpmTrack),
         GlobalZIndex(11),
     ));
     commands.spawn((
         rounded_node(layout.hud, 6.0),
-        BackgroundColor(accent),
-        FillBar(FillKind::Slip),
+        BackgroundColor(ACCENT),
+        FillBar(FillKind::Rpm),
         GlobalZIndex(12),
     ));
     commands.spawn((
@@ -1288,6 +1300,7 @@ fn spawn_touch_ui(commands: &mut Commands, assets: &AssetServer) {
             ..rounded_node(layout.hud, 10.0)
         },
         BackgroundColor(Color::srgba(0.04, 0.06, 0.10, 0.55)),
+        BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.14)),
         GlobalZIndex(11),
         HudPart::Info,
     ));
@@ -1328,6 +1341,16 @@ fn spawn_touch_ui(commands: &mut Commands, assets: &AssetServer) {
                     abs_node(layout.rect(kind)),
                     img(name),
                     UiTransform::default(),
+                    // Round glass icon buttons (pause/restart/camera) get
+                    // a soft drop shadow; the layout pass gives them a
+                    // circular corner radius so the shadow follows the art.
+                    BoxShadow::new(
+                        Color::srgba(0.0, 0.0, 0.0, if matches!(kind, ControlKind::Pause | ControlKind::Restart | ControlKind::Camera) { 0.40 } else { 0.0 }),
+                        Val::Px(0.0),
+                        Val::Px(4.0),
+                        Val::Px(0.0),
+                        Val::Px(14.0),
+                    ),
                     ControlNode(kind),
                 ));
             };
@@ -1551,7 +1574,7 @@ fn layout_touch_ui(
     mut controls: Query<(&ControlNode, &mut Node, &mut ImageNode, &mut UiTransform, &mut Visibility)>,
     mut fills: Query<(&FillBar, &mut Node, &mut BackgroundColor), Without<ControlNode>>,
     mut texts: Query<(&HudPart, &mut Node, &mut TextFont, &mut Visibility), (Without<ControlNode>, Without<FillBar>)>,
-    mut spans: Query<&mut TextFont, (With<TextSpan>, Without<HudPart>)>,
+    mut spans: Query<&mut TextFont, (With<HudUnit>, Without<HudPart>)>,
     mut root: Query<&mut Visibility, (With<TouchRoot>, Without<ControlNode>, Without<HudPart>)>,
     mut last_size: Local<Option<(u32, u32, usize, usize)>>,
 ) {
@@ -1581,7 +1604,15 @@ fn layout_touch_ui(
         let kind = control.0;
         let rect = layout.rect(kind);
         if relayout {
-            *node = abs_node(rect);
+            // Keep the glass pill / round-button corner radii so their
+            // box shadows follow the artwork instead of a square rect.
+            *node = match kind {
+                ControlKind::HudBar => rounded_node(rect, rect.height() * 0.5),
+                ControlKind::Pause | ControlKind::Restart | ControlKind::Camera => {
+                    rounded_node(rect, rect.width() * 0.5)
+                }
+                _ => abs_node(rect),
+            };
         }
         let is_pressed = pressed(kind);
         image.color = if is_pressed {
@@ -1615,7 +1646,7 @@ fn layout_touch_ui(
         }
     }
 
-    // Fill bars: pedal tracks baked into the art, slip bar inside the HUD.
+    // Fill bars: pedal tracks baked into the art, rpm bar inside the HUD pill.
     let gas_track = Rect::new(
         layout.gas.min.x + layout.gas.width() * 0.224,
         layout.gas.min.y + layout.gas.height() * 0.900,
@@ -1628,20 +1659,20 @@ fn layout_touch_ui(
         layout.brake.min.x + layout.brake.width() * 0.767,
         layout.brake.min.y + layout.brake.height() * 0.902,
     );
-    let slip_track = Rect::new(
+    let rpm_track = Rect::new(
         layout.hud.min.x + 64.0 * s,
         layout.hud.max.y - 17.0 * s,
         layout.hud.max.x - 64.0 * s,
         layout.hud.max.y - 11.0 * s,
     );
-    let slip = game.vehicle.body_slip_deg().abs();
+    let rpm_frac = (game.vehicle.rpm / 7000.0).clamp(0.0, 1.0);
     for (fill, mut node, mut bg) in &mut fills {
         let _ = &fill;
         let (track, value) = match fill.0 {
             FillKind::Gas => (gas_track, state.throttle),
             FillKind::Brake => (brake_track, state.brake),
-            FillKind::Slip => (slip_track, (slip / 22.0).clamp(0.0, 1.0)),
-            FillKind::SlipTrack => (slip_track, 1.0),
+            FillKind::Rpm => (rpm_track, rpm_frac),
+            FillKind::RpmTrack => (rpm_track, 1.0),
         };
         *node = rounded_node(
             Rect::new(
@@ -1652,13 +1683,13 @@ fn layout_touch_ui(
             ),
             6.0 * s,
         );
-        if fill.0 == FillKind::Slip {
-            bg.0 = if slip > 20.0 {
+        if fill.0 == FillKind::Rpm {
+            bg.0 = if game.vehicle.rpm > 6500.0 {
                 Color::srgb(0.94, 0.27, 0.27)
-            } else if slip > 12.0 {
+            } else if game.vehicle.rpm > 5500.0 {
                 Color::srgb(0.98, 0.65, 0.10)
             } else {
-                Color::srgb(0.22, 0.74, 0.97)
+                ACCENT
             };
         }
     }
@@ -1696,6 +1727,7 @@ fn layout_touch_ui(
                 let cx = layout.hud.center().x;
                 *node = Node {
                     padding: UiRect::all(Val::Px(5.0 * s)),
+                    border: UiRect::all(Val::Px(1.0)),
                     ..rounded_node(
                         Rect::new(cx - w * 0.5, layout.hud.max.y + 8.0 * s, cx + w * 0.5, layout.hud.max.y + 40.0 * s),
                         10.0 * s,
@@ -1721,10 +1753,21 @@ fn layout_touch_ui(
 }
 
 // ---------------------------------------------------------------------------
-// Loading / stage-select / pause / result UI (dark-glass, Korean labels).
-// The game boots into Loading, then StageSelect; gameplay only starts
-// after picking a stage and the countdown.
+// Loading / stage-select / pause / result / countdown UI.
+//
+// Restyled to the approved concept direction: dark glass panels over the
+// menu artwork, sky-blue (#38BDF8) accent with simulated glow (layered
+// borders + blurred box shadows, since Bevy UI has no bloom), big bold
+// Korean type. All text is real UI text in the bundled Noto Sans KR
+// subsets (regular + bold); artwork in assets/ui/ carries no text.
 // ---------------------------------------------------------------------------
+
+/// Sky-blue accent from the concept art (#38BDF8).
+const ACCENT: Color = Color::srgb(0.22, 0.741, 0.973);
+/// Dimmed secondary text on glass.
+const DIM: Color = Color::srgb(0.62, 0.71, 0.78);
+/// Gold for earned stars.
+const GOLD: Color = Color::srgb(1.0, 0.76, 0.20);
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum MenuLayer {
@@ -1739,8 +1782,16 @@ enum MenuLayer {
 enum MenuLabel {
     LoadingStatus,
     Countdown,
-    Result,
+    ResultTitle,
+    ResultTime,
+    ResultRail,
+    ResultSpeed,
 }
+
+/// One of the three result stars (index 0..3); coloured gold or dimmed
+/// from the actual outcome in `sync_menu_ui`.
+#[derive(Component)]
+struct ResultStar(usize);
 
 #[derive(Component)]
 struct LoadingBar;
@@ -1762,16 +1813,37 @@ fn menu_text(
     text: &str,
     size: f32,
     color: Color,
+    justify: Justify,
 ) {
     parent.spawn((
         Text::new(text),
         TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(size), ..default() },
         TextColor(color),
-        TextLayout { justify: Justify::Center, ..default() },
+        TextLayout { justify, ..default() },
+        TextShadow { offset: Vec2::new(0.0, 2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.45) },
     ));
 }
 
-fn overlay_root(layer: MenuLayer, alpha: f32) -> impl Bundle {
+/// GRIP (white) ZERO (sky-blue) wordmark as one text node with a span.
+fn logo(parent: &mut ChildSpawnerCommands, bold: &Handle<Font>, size: f32) {
+    parent
+        .spawn((
+            Text::new("GRIP "),
+            TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(size), ..default() },
+            TextColor(Color::WHITE),
+            TextLayout { justify: Justify::Center, ..default() },
+            TextShadow { offset: Vec2::new(0.0, 3.0), color: Color::srgba(0.0, 0.0, 0.0, 0.55) },
+        ))
+        .with_children(|text| {
+            text.spawn((
+                TextSpan::new("ZERO"),
+                TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(size), ..default() },
+                TextColor(ACCENT),
+            ));
+        });
+}
+
+fn overlay_root(layer: MenuLayer, alpha: f32, justify: JustifyContent) -> impl Bundle {
     (
         Node {
             position_type: PositionType::Absolute,
@@ -1781,7 +1853,7 @@ fn overlay_root(layer: MenuLayer, alpha: f32) -> impl Bundle {
             height: Val::Percent(100.0),
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
+            justify_content: justify,
             row_gap: Val::Px(18.0),
             padding: UiRect::all(Val::Px(24.0)),
             ..default()
@@ -1792,24 +1864,74 @@ fn overlay_root(layer: MenuLayer, alpha: f32) -> impl Bundle {
     )
 }
 
+/// Full-screen artwork plus a dark scrim, as the first (bottom) children
+/// of a menu root. Decorative only: never intercepts clicks.
+fn menu_background(root: &mut ChildSpawnerCommands, assets: &AssetServer, name: &str, scrim: f32) {
+    let full = Node {
+        position_type: PositionType::Absolute,
+        left: Val::Px(0.0),
+        top: Val::Px(0.0),
+        width: Val::Percent(100.0),
+        height: Val::Percent(100.0),
+        ..default()
+    };
+    root.spawn((
+        full.clone(),
+        ImageNode { image: assets.load(format!("ui/{name}.jpg")), image_mode: NodeImageMode::Stretch, ..default() },
+        bevy::picking::Pickable::IGNORE,
+    ));
+    root.spawn((
+        full,
+        BackgroundColor(Color::srgba(0.02, 0.05, 0.09, scrim)),
+        bevy::picking::Pickable::IGNORE,
+    ));
+}
+
+/// Thin divider line inside a glass panel.
+fn divider(parent: &mut ChildSpawnerCommands) {
+    parent.spawn((
+        Node { width: Val::Percent(100.0), height: Val::Px(1.0), ..default() },
+        BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.14)),
+    ));
+}
+
 fn action_button(
     parent: &mut ChildSpawnerCommands,
-    font: &Handle<Font>,
+    bold: &Handle<Font>,
     action: MenuAction,
     label: &str,
     width: f32,
+    primary: bool,
 ) {
+    let (bg, border, text_color, shadow) = if primary {
+        (
+            ACCENT,
+            Color::srgba(0.55, 0.85, 1.0, 0.9),
+            Color::srgb(0.02, 0.10, 0.18),
+            BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.55), Val::Px(0.0), Val::Px(0.0), Val::Px(1.0), Val::Px(22.0)),
+        )
+    } else {
+        (
+            Color::srgba(0.10, 0.16, 0.24, 0.85),
+            Color::srgba(1.0, 1.0, 1.0, 0.18),
+            Color::WHITE,
+            BoxShadow::new(Color::srgba(0.0, 0.0, 0.0, 0.35), Val::Px(0.0), Val::Px(4.0), Val::Px(0.0), Val::Px(14.0)),
+        )
+    };
     parent
         .spawn((
             Node {
                 width: Val::Px(width),
-                height: Val::Px(58.0),
+                height: Val::Px(60.0),
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::Center,
+                border: UiRect::all(Val::Px(1.0)),
                 border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(16.0))),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.10, 0.16, 0.24, 0.92)),
+            BackgroundColor(bg),
+            BorderColor::all(border),
+            shadow,
             MenuButton(action),
         ))
         .observe(move |_: On<bevy::picking::events::PointerClick>,
@@ -1819,30 +1941,89 @@ fn action_button(
             handle_menu_action(action, &mut game, &mut flow, &mut touch);
         })
         .with_children(|button| {
-            menu_text(button, font, label, 24.0, Color::WHITE);
+            menu_text(button, bold, label, 24.0, text_color, Justify::Center);
+        });
+}
+
+/// Padlock drawn from UI shapes (the subset font has no lock glyph):
+/// an outlined shackle arc over a rounded body with a keyhole dot.
+fn lock_glyph(parent: &mut ChildSpawnerCommands) {
+    parent
+        .spawn(Node {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|lock| {
+            // Shackle: top/left/right borders of a rounded-top node.
+            lock.spawn((
+                Node {
+                    width: Val::Px(34.0),
+                    height: Val::Px(30.0),
+                    border: UiRect { left: Val::Px(7.0), right: Val::Px(7.0), top: Val::Px(7.0), bottom: Val::Px(0.0) },
+                    border_radius: BorderRadius {
+                        top_left: CornerRadius::circular(Val::Px(17.0)),
+                        top_right: CornerRadius::circular(Val::Px(17.0)),
+                        bottom_left: CornerRadius::circular(Val::Px(0.0)),
+                        bottom_right: CornerRadius::circular(Val::Px(0.0)),
+                    },
+                    ..default()
+                },
+                BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.92)),
+            ));
+            // Body with keyhole.
+            lock.spawn((
+                Node {
+                    width: Val::Px(52.0),
+                    height: Val::Px(40.0),
+                    margin: UiRect::top(Val::Px(-4.0)),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(9.0))),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.92)),
+                BoxShadow::new(Color::srgba(0.0, 0.0, 0.0, 0.45), Val::Px(0.0), Val::Px(4.0), Val::Px(0.0), Val::Px(12.0)),
+            ))
+            .with_children(|body| {
+                body.spawn((
+                    Node {
+                        width: Val::Px(11.0),
+                        height: Val::Px(11.0),
+                        border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(6.0))),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgb(0.10, 0.14, 0.20)),
+                ));
+            });
         });
 }
 
 fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
     let font: Handle<Font> = assets.load("fonts/NotoSansKR-subset.ttf");
-    let accent = Color::srgb(0.22, 0.74, 0.97);
-    let dim = Color::srgb(0.62, 0.71, 0.78);
+    let bold: Handle<Font> = assets.load("fonts/NotoSansKR-bold-subset.ttf");
 
     // Loading screen: presented on frame one, animates while the staged
-    // startup runs behind it.
+    // startup runs behind it. Artwork + scrim, huge wordmark, glowing
+    // thin progress bar low on the screen (concept 01).
     commands
-        .spawn(overlay_root(MenuLayer::Loading, 1.0))
+        .spawn(overlay_root(MenuLayer::Loading, 0.0, JustifyContent::Center))
         .with_children(|root| {
-            menu_text(root, &font, "GRIP ZERO", 72.0, Color::WHITE);
-            menu_text(root, &font, "빙판·눈길 극한 주행 시뮬레이터", 22.0, accent);
+            menu_background(root, assets, "menu-bg", 0.38);
+            logo(root, &bold, 96.0);
+            menu_text(root, &bold, "빙판·눈길 극한 주행 시뮬레이터", 25.0, Color::srgb(0.90, 0.94, 0.98), Justify::Center);
+            root.spawn(Node { height: Val::Px(96.0), ..default() });
             root.spawn((
                 Node {
-                    width: Val::Px(420.0),
-                    height: Val::Px(10.0),
+                    width: Val::Px(540.0),
+                    height: Val::Px(9.0),
+                    border: UiRect::all(Val::Px(1.0)),
                     border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(5.0))),
+                    overflow: Overflow::clip(),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.14)),
+                BackgroundColor(Color::srgba(0.02, 0.05, 0.09, 0.55)),
+                BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.28)),
             ))
             .with_children(|track| {
                 track.spawn((
@@ -1852,51 +2033,80 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                         border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(5.0))),
                         ..default()
                     },
-                    BackgroundColor(accent),
+                    BackgroundColor(ACCENT),
+                    BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.8), Val::Px(0.0), Val::Px(0.0), Val::Px(2.0), Val::Px(14.0)),
                     LoadingBar,
                 ));
             });
             root.spawn((
                 Text::new("로딩 중…"),
                 TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(20.0), ..default() },
-                TextColor(dim),
+                TextColor(Color::srgb(0.82, 0.88, 0.94)),
+                TextShadow { offset: Vec2::new(0.0, 2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.5) },
                 MenuLabel::LoadingStatus,
             ));
         });
 
-    // Stage select.
+    // Stage select (concept 02): wordmark top-left, heading, four glass
+    // cards with vehicle artwork; locked stages dimmed with a padlock.
     commands
-        .spawn(overlay_root(MenuLayer::StageSelect, 0.62))
+        .spawn(overlay_root(MenuLayer::StageSelect, 0.0, JustifyContent::FlexStart))
         .with_children(|root| {
-            menu_text(root, &font, "GRIP ZERO", 64.0, Color::WHITE);
-            menu_text(root, &font, "스테이지를 선택하세요", 22.0, accent);
+            menu_background(root, assets, "menu-bg", 0.42);
             root.spawn(Node {
+                width: Val::Percent(100.0),
                 flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(16.0),
-                align_items: AlignItems::Stretch,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                ..default()
+            })
+            .with_children(|header| {
+                logo(header, &bold, 42.0);
+                menu_text(header, &font, concat!("v", env!("CARGO_PKG_VERSION")), 16.0, DIM, Justify::Right);
+            });
+            root.spawn(Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                ..default()
+            })
+            .with_children(|heading| {
+                menu_text(heading, &bold, "스테이지 선택", 44.0, Color::WHITE, Justify::Left);
+            });
+            root.spawn(Node {
+                flex_grow: 1.0,
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(18.0),
+                align_items: AlignItems::Center,
                 justify_content: JustifyContent::Center,
                 ..default()
             })
             .with_children(|row| {
+                const CARD_ART: [&str; 4] = ["stage-sedan", "stage-suv", "stage-bus", "stage-trailer"];
                 for (i, stage) in STAGES.iter().enumerate() {
                     let unlocked = stage.spec_index.is_some();
+                    let border = if unlocked {
+                        ACCENT
+                    } else {
+                        Color::srgba(1.0, 1.0, 1.0, 0.16)
+                    };
+                    let shadow = if unlocked {
+                        BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.55), Val::Px(0.0), Val::Px(0.0), Val::Px(2.0), Val::Px(26.0))
+                    } else {
+                        BoxShadow::new(Color::srgba(0.0, 0.0, 0.0, 0.45), Val::Px(0.0), Val::Px(8.0), Val::Px(0.0), Val::Px(20.0))
+                    };
                     row.spawn((
                         Node {
-                            width: Val::Px(248.0),
-                            height: Val::Px(208.0),
+                            width: Val::Px(262.0),
+                            height: Val::Px(378.0),
                             flex_direction: FlexDirection::Column,
-                            align_items: AlignItems::Center,
-                            justify_content: JustifyContent::Center,
-                            row_gap: Val::Px(8.0),
-                            padding: UiRect::all(Val::Px(16.0)),
+                            border: UiRect::all(Val::Px(if unlocked { 2.0 } else { 1.0 })),
                             border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(20.0))),
+                            overflow: Overflow::clip(),
                             ..default()
                         },
-                        BackgroundColor(if unlocked {
-                            Color::srgba(0.08, 0.15, 0.24, 0.94)
-                        } else {
-                            Color::srgba(0.05, 0.07, 0.11, 0.88)
-                        }),
+                        BackgroundColor(Color::srgba(0.05, 0.09, 0.15, 0.90)),
+                        BorderColor::all(border),
+                        shadow,
                         MenuButton(MenuAction::Stage(i)),
                     ))
                     .observe(move |_: On<bevy::picking::events::PointerClick>,
@@ -1906,57 +2116,220 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                         handle_menu_action(MenuAction::Stage(i), &mut game, &mut flow, &mut touch);
                     })
                     .with_children(|card| {
-                        menu_text(card, &font, &format!("스테이지 {}", i + 1), 18.0, accent);
-                        menu_text(card, &font, stage.title, 28.0, if unlocked { Color::WHITE } else { dim });
-                        menu_text(card, &font, stage.subtitle, 17.0, dim);
-                        menu_text(card, &font, stage.vehicle, 20.0, if unlocked { accent } else { dim });
-                        menu_text(
-                            card,
-                            &font,
-                            if unlocked { "시작하기" } else { "준비 중" },
-                            18.0,
-                            if unlocked { Color::srgb(0.35, 0.95, 0.55) } else { dim },
-                        );
+                        // Vehicle artwork; locked cards are dimmed and
+                        // carry a padlock over the image.
+                        card.spawn((
+                            Node { width: Val::Percent(100.0), height: Val::Px(196.0), ..default() },
+                            ImageNode {
+                                image: assets.load(format!("ui/{}.jpg", CARD_ART[i])),
+                                image_mode: NodeImageMode::Stretch,
+                                color: if unlocked { Color::WHITE } else { Color::srgb(0.42, 0.45, 0.50) },
+                                ..default()
+                            },
+                            bevy::picking::Pickable::IGNORE,
+                        ));
+                        if !unlocked {
+                            card.spawn((
+                                Node {
+                                    position_type: PositionType::Absolute,
+                                    left: Val::Px(0.0),
+                                    top: Val::Px(0.0),
+                                    width: Val::Percent(100.0),
+                                    height: Val::Px(196.0),
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::Center,
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgba(0.04, 0.06, 0.09, 0.30)),
+                                bevy::picking::Pickable::IGNORE,
+                            ))
+                            .with_children(|overlay| {
+                                lock_glyph(overlay);
+                            });
+                        }
+                        card.spawn(Node {
+                            flex_grow: 1.0,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: Val::Px(6.0),
+                            padding: UiRect::all(Val::Px(18.0)),
+                            ..default()
+                        })
+                        .with_children(|body| {
+                            if unlocked {
+                                menu_text(body, &bold, stage.title, 27.0, Color::WHITE, Justify::Left);
+                                menu_text(body, &font, stage.vehicle, 20.0, ACCENT, Justify::Left);
+                                menu_text(body, &font, stage.subtitle, 16.0, DIM, Justify::Left);
+                                body.spawn(Node { flex_grow: 1.0, ..default() });
+                                body.spawn(Node {
+                                    width: Val::Percent(100.0),
+                                    flex_direction: FlexDirection::Row,
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    ..default()
+                                })
+                                .with_children(|bottom| {
+                                    menu_text(bottom, &bold, "★★★", 25.0, GOLD, Justify::Left);
+                                    // Play affordance: glowing accent disc.
+                                    bottom.spawn((
+                                        Node {
+                                            width: Val::Px(48.0),
+                                            height: Val::Px(48.0),
+                                            align_items: AlignItems::Center,
+                                            justify_content: JustifyContent::Center,
+                                            border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(24.0))),
+                                            ..default()
+                                        },
+                                        BackgroundColor(ACCENT),
+                                        BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.65), Val::Px(0.0), Val::Px(0.0), Val::Px(1.0), Val::Px(16.0)),
+                                    ))
+                                    .with_children(|play| {
+                                        menu_text(play, &bold, "▶", 20.0, Color::WHITE, Justify::Center);
+                                    });
+                                });
+                            } else {
+                                menu_text(body, &bold, stage.vehicle, 27.0, Color::srgb(0.78, 0.83, 0.89), Justify::Left);
+                                menu_text(body, &font, "준비 중", 19.0, DIM, Justify::Left);
+                                menu_text(body, &font, stage.subtitle, 16.0, Color::srgba(0.62, 0.71, 0.78, 0.75), Justify::Left);
+                            }
+                        });
                     });
                 }
             });
-            menu_text(root, &font, "터치 또는 Enter로 시작 · 조향 휠은 실제 차량 각도까지 돌아갑니다", 17.0, dim);
-            menu_text(root, &font, concat!("v", env!("CARGO_PKG_VERSION")), 14.0, dim);
+            menu_text(root, &font, "터치 또는 Enter로 시작 · 조향 휠은 실제 차량 각도까지 돌아갑니다", 16.0, Color::srgb(0.82, 0.88, 0.94), Justify::Center);
         });
 
-    // Pause panel.
+    // Pause panel (concept 06): glass card over the dimmed game.
     commands
-        .spawn(overlay_root(MenuLayer::Pause, 0.66))
-        .with_children(|root| {
-            menu_text(root, &font, "일시정지", 44.0, Color::WHITE);
-            action_button(root, &font, MenuAction::Resume, "계속하기", 320.0);
-            action_button(root, &font, MenuAction::Restart, "다시 시작", 320.0);
-            action_button(root, &font, MenuAction::ToMenu, "스테이지 선택", 320.0);
-        });
-
-    // Result panel.
-    commands
-        .spawn(overlay_root(MenuLayer::Result, 0.66))
+        .spawn(overlay_root(MenuLayer::Pause, 0.58, JustifyContent::Center))
         .with_children(|root| {
             root.spawn((
-                Text::new(""),
-                TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(40.0), ..default() },
-                TextColor(Color::WHITE),
-                TextLayout { justify: Justify::Center, ..default() },
-                MenuLabel::Result,
-            ));
-            action_button(root, &font, MenuAction::Restart, "다시 시작", 320.0);
-            action_button(root, &font, MenuAction::ToMenu, "스테이지 선택", 320.0);
+                Node {
+                    width: Val::Px(430.0),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    row_gap: Val::Px(16.0),
+                    padding: UiRect::all(Val::Px(34.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(26.0))),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.05, 0.09, 0.15, 0.88)),
+                BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.20)),
+                BoxShadow::new(Color::srgba(0.0, 0.0, 0.0, 0.55), Val::Px(0.0), Val::Px(14.0), Val::Px(0.0), Val::Px(42.0)),
+            ))
+            .with_children(|panel| {
+                logo(panel, &bold, 30.0);
+                menu_text(panel, &bold, "일시정지", 44.0, Color::WHITE, Justify::Center);
+                divider(panel);
+                action_button(panel, &bold, MenuAction::Resume, "계속하기", 362.0, true);
+                action_button(panel, &bold, MenuAction::Restart, "다시 시작", 362.0, false);
+                action_button(panel, &bold, MenuAction::ToMenu, "스테이지 선택", 362.0, false);
+            });
         });
 
-    // Countdown number.
+    // Result panel (concept 07): title, three stars, stat rows, actions.
+    commands
+        .spawn(overlay_root(MenuLayer::Result, 0.55, JustifyContent::Center))
+        .with_children(|root| {
+            root.spawn((
+                Node {
+                    width: Val::Px(472.0),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Center,
+                    row_gap: Val::Px(16.0),
+                    padding: UiRect::all(Val::Px(36.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(26.0))),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.05, 0.09, 0.15, 0.90)),
+                BorderColor::all(Color::srgba(0.22, 0.741, 0.973, 0.55)),
+                BoxShadow(vec![
+                    ShadowStyle { color: Color::srgba(0.0, 0.0, 0.0, 0.55), x_offset: Val::Px(0.0), y_offset: Val::Px(14.0), spread_radius: Val::Px(0.0), blur_radius: Val::Px(42.0) },
+                    ShadowStyle { color: Color::srgba(0.22, 0.741, 0.973, 0.35), x_offset: Val::Px(0.0), y_offset: Val::Px(0.0), spread_radius: Val::Px(1.0), blur_radius: Val::Px(30.0) },
+                ]),
+            ))
+            .with_children(|panel| {
+                panel.spawn((
+                    Text::new("스테이지 클리어"),
+                    TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(42.0), ..default() },
+                    TextColor(Color::WHITE),
+                    TextLayout { justify: Justify::Center, ..default() },
+                    TextShadow { offset: Vec2::new(0.0, 2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.5) },
+                    MenuLabel::ResultTitle,
+                ));
+                // Accent rule under the title, as in the concept.
+                panel.spawn((
+                    Node { width: Val::Px(150.0), height: Val::Px(3.0), border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(2.0))), ..default() },
+                    BackgroundColor(ACCENT),
+                    BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.8), Val::Px(0.0), Val::Px(0.0), Val::Px(1.0), Val::Px(12.0)),
+                ));
+                panel.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(14.0),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                })
+                .with_children(|stars| {
+                    for i in 0..3 {
+                        stars.spawn((
+                            Text::new("★"),
+                            TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(58.0), ..default() },
+                            TextColor(GOLD),
+                            TextShadow { offset: Vec2::new(0.0, 3.0), color: Color::srgba(0.0, 0.0, 0.0, 0.5) },
+                            ResultStar(i),
+                        ));
+                    }
+                });
+                let stat_row = |panel: &mut ChildSpawnerCommands, label: &str, value: MenuLabel, value_color: Color| {
+                    panel.spawn(Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        menu_text(row, &font, label, 21.0, DIM, Justify::Left);
+                        row.spawn((
+                            Text::new("-"),
+                            TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(25.0), ..default() },
+                            TextColor(value_color),
+                            TextLayout { justify: Justify::Right, ..default() },
+                            value,
+                        ));
+                    });
+                    divider(panel);
+                };
+                stat_row(panel, "기록", MenuLabel::ResultTime, Color::WHITE);
+                stat_row(panel, "레일 접촉", MenuLabel::ResultRail, ACCENT);
+                stat_row(panel, "최고 속도", MenuLabel::ResultSpeed, Color::WHITE);
+                panel.spawn(Node {
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(14.0),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                })
+                .with_children(|buttons| {
+                    action_button(buttons, &bold, MenuAction::Restart, "다시 시작", 193.0, false);
+                    action_button(buttons, &bold, MenuAction::ToMenu, "스테이지 선택", 193.0, true);
+                });
+            });
+        });
+
+    // Countdown (concept 03): glowing number in a dark glass circle with
+    // a sky-blue ring and a fainter outer halo ring.
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(0.0),
-                top: Val::Percent(30.0),
+                top: Val::Px(0.0),
                 width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                align_items: AlignItems::Center,
                 justify_content: JustifyContent::Center,
                 ..default()
             },
@@ -1965,11 +2338,29 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
         ))
         .with_children(|root| {
             root.spawn((
-                Text::new("3"),
-                TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(120.0), ..default() },
-                TextColor(Color::WHITE),
-                MenuLabel::Countdown,
-            ));
+                Node {
+                    width: Val::Px(204.0),
+                    height: Val::Px(204.0),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    border: UiRect::all(Val::Px(3.0)),
+                    border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(102.0))),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.03, 0.07, 0.12, 0.62)),
+                BorderColor::all(ACCENT),
+                Outline::new(Val::Px(2.0), Val::Px(7.0), Color::srgba(0.22, 0.741, 0.973, 0.35)),
+                BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.60), Val::Px(0.0), Val::Px(0.0), Val::Px(4.0), Val::Px(40.0)),
+            ))
+            .with_children(|circle| {
+                circle.spawn((
+                    Text::new("3"),
+                    TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(108.0), ..default() },
+                    TextColor(ACCENT),
+                    TextShadow { offset: Vec2::new(0.0, 0.0), color: Color::srgba(0.22, 0.741, 0.973, 0.0) },
+                    MenuLabel::Countdown,
+                ));
+            });
         });
 }
 
@@ -2037,6 +2428,7 @@ fn sync_menu_ui(
     time: Res<Time>,
     mut layers: Query<(&MenuLayer, &mut Visibility)>,
     mut labels: Query<(&MenuLabel, &mut Text)>,
+    mut stars: Query<(&ResultStar, &mut TextColor)>,
     mut bar: Query<&mut Node, With<LoadingBar>>,
 ) {
     for (layer, mut vis) in &mut layers {
@@ -2054,53 +2446,54 @@ fn sync_menu_ui(
     }
     if flow.screen == Screen::Loading {
         if let Ok(mut node) = bar.single_mut() {
-        // Step progress plus a gentle pulse so the bar visibly animates
-        // even while a heavy step runs between frames.
-        let base = (flow.load_step as f32 + (flow.load_frames as f32 / 24.0).min(0.9)) / 4.0;
-        let pulse = (time.elapsed_secs() * 2.2).sin() * 0.012;
+            // Step progress plus a gentle pulse so the bar visibly animates
+            // even while a heavy step runs between frames.
+            let base = (flow.load_step as f32 + (flow.load_frames as f32 / 24.0).min(0.9)) / 4.0;
+            let pulse = (time.elapsed_secs() * 2.2).sin() * 0.012;
             node.width = Val::Percent(((base + pulse).clamp(0.03, 0.99)) * 100.0);
         }
     }
+    // Earned stars from the actual outcome; a crash earns none.
+    let earned = match game.outcome {
+        Outcome::Cleared(stars) => stars as usize,
+        _ => 0,
+    };
+    for (star, mut color) in &mut stars {
+        let wanted = if star.0 < earned {
+            GOLD
+        } else {
+            Color::srgba(0.45, 0.52, 0.62, 0.55)
+        };
+        if color.0 != wanted {
+            color.0 = wanted;
+        }
+    }
     for (label, mut text) in &mut labels {
-        match label {
-            MenuLabel::LoadingStatus => {
-                let msg = match flow.load_step {
-                    0 => "로딩 중… 도로를 깔고 있어요",
-                    1 => "로딩 중… 차량을 불러오고 있어요",
-                    2 => "로딩 중… 조작 UI를 준비하고 있어요",
-                    _ => "로딩 중… 거의 다 됐어요",
-                };
-                if **text != msg {
-                    **text = msg.to_string();
-                }
-            }
+        let msg = match label {
+            MenuLabel::LoadingStatus => match flow.load_step {
+                0 => "로딩 중… 도로를 깔고 있어요".to_string(),
+                1 => "로딩 중… 차량을 불러오고 있어요".to_string(),
+                2 => "로딩 중… 조작 UI를 준비하고 있어요".to_string(),
+                _ => "로딩 중… 거의 다 됐어요".to_string(),
+            },
             MenuLabel::Countdown => {
                 let n = flow.countdown.ceil().clamp(1.0, 3.0) as i32;
-                let msg = n.to_string();
-                if **text != msg {
-                    **text = msg;
-                }
+                n.to_string()
             }
-            MenuLabel::Result => {
-                if flow.screen == Screen::Finished {
-                    let msg = match game.outcome {
-                        Outcome::Cleared(stars) => format!(
-                            "완주! {}\n기록 {:.1}초 · 레일 접촉 {}회",
-                            "★".repeat(stars as usize),
-                            game.elapsed,
-                            game.rail_touches
-                        ),
-                        Outcome::Crashed => format!(
-                            "사고 발생\n{:.0}m 지점 · 기록 {:.1}초",
-                            game.vehicle.x, game.elapsed
-                        ),
-                        Outcome::Running => String::new(),
-                    };
-                    if **text != msg {
-                        **text = msg;
-                    }
-                }
+            MenuLabel::ResultTitle => match game.outcome {
+                Outcome::Crashed => "사고 발생".to_string(),
+                _ => "스테이지 클리어".to_string(),
+            },
+            MenuLabel::ResultTime => {
+                let mins = (game.elapsed / 60.0) as u32;
+                let secs = game.elapsed - mins as f32 * 60.0;
+                format!("{mins}:{secs:05.2}")
             }
+            MenuLabel::ResultRail => format!("{}회", game.rail_touches),
+            MenuLabel::ResultSpeed => format!("{:.0} km/h", game.top_speed_kmh),
+        };
+        if **text != msg {
+            **text = msg;
         }
     }
 }
