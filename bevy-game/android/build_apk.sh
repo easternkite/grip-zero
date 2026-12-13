@@ -31,12 +31,21 @@ cp ios/GripZero/Assets.xcassets/AppIcon.appiconset/icon-1024.png \
 "$BT/aapt2" link -o "$STAGE/base.apk" -I "$ANDROID_JAR" \
   --manifest android/AndroidManifest.xml "$STAGE/res.zip"
 
+echo "==> compile immersive-fullscreen activity (javac + d8)"
+# GripZeroActivity extends NativeActivity and hides the system bars
+# (transient swipe-to-reveal); everything else stays native.
+mkdir -p "$STAGE/classes"
+javac -source 17 -target 17 -cp "$ANDROID_JAR" -d "$STAGE/classes" \
+  android/java/com/easternkite/gripzero/GripZeroActivity.java
+"$BT/d8" --lib "$ANDROID_JAR" --output "$STAGE" \
+  "$STAGE/classes/com/easternkite/gripzero/GripZeroActivity.class"
+
 echo "==> add native lib + assets"
 mkdir -p "$STAGE/lib/arm64-v8a" "$STAGE/assets"
 cp "$SO" "$STAGE/lib/arm64-v8a/"
 # Game assets; truck.glb is unused by the runtime, keep the APK lean.
 rsync -a --exclude 'models/truck.glb' assets/ "$STAGE/assets/"
-(cd "$STAGE" && zip -q -r base.apk lib assets)
+(cd "$STAGE" && zip -q -r base.apk lib assets classes.dex)
 
 echo "==> zipalign + sign (debug key)"
 "$BT/zipalign" -f 4 "$STAGE/base.apk" "$STAGE/aligned.apk"

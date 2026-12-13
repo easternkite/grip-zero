@@ -152,11 +152,16 @@ impl Zone {
     }
 
     fn surface(self) -> Surface {
+        // Peak friction coefficients vs real-world references for a
+        // sedan on summer/all-season tyres: dry asphalt 0.9-1.0, wet
+        // asphalt 0.5-0.7, packed snow 0.2-0.3, ice / black ice 0.1-0.2.
+        // (Wet was 0.78 -- nearly dry -- which made the wet zone feel
+        // wrong and the step down to ice a cliff.)
         match self {
-            Zone::WetAsphalt => Surface { mu: 0.78, name: "WET ASPHALT" },
-            Zone::BlackIce => Surface { mu: 0.12, name: "BLACK ICE" },
-            Zone::PackedSnow => Surface { mu: 0.30, name: "PACKED SNOW" },
-            Zone::DryAsphalt => Surface { mu: 1.0, name: "DRY ASPHALT" },
+            Zone::WetAsphalt => Surface { mu: 0.62, name: "WET ASPHALT" },
+            Zone::BlackIce => Surface { mu: 0.14, name: "BLACK ICE" },
+            Zone::PackedSnow => Surface { mu: 0.28, name: "PACKED SNOW" },
+            Zone::DryAsphalt => Surface { mu: 0.95, name: "DRY ASPHALT" },
         }
     }
 }
@@ -220,6 +225,11 @@ struct BannerText;
 struct MainCamera;
 #[derive(Component)]
 struct CarBody;
+/// Procedural closed-sedan cabin (roof, pillars, mirror, visors, door
+/// cards) shown only in first person; the GLB whitelist hides the real
+/// roof/pillars/glass, which read as an open-top convertible.
+#[derive(Component)]
+struct CabinRoot;
 
 #[bevy_main]
 fn main() {
@@ -520,6 +530,98 @@ fn loading_step(
     }
 }
 
+
+/// Closed-sedan cabin dressing for the first-person view, built from
+/// low-poly boxes in car space (+X forward, Y up, +Z right; driver eye
+/// at x 0.18, y 1.04). 22 entities / ~264 triangles / 5 materials, no
+/// extra lights -- negligible next to the GLB interior on mobile.
+/// Visible only in first person (see sync_car_visibility); in chase cam
+/// the real GLB bodywork provides the roof and pillars.
+fn spawn_cabin(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    // Slight emissive lifts: the cabin interior receives almost no
+    // direct light, so unlit PBR surfaces read as flat black silhouettes.
+    let headliner = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.40, 0.41, 0.43),
+        perceptual_roughness: 0.95,
+        emissive: LinearRgba::rgb(0.045, 0.045, 0.05),
+        ..default()
+    });
+    let leather = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.070, 0.072, 0.082),
+        perceptual_roughness: 0.72,
+        emissive: LinearRgba::rgb(0.018, 0.018, 0.024),
+        ..default()
+    });
+    let accent = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.30, 0.050, 0.070),
+        perceptual_roughness: 0.60,
+        ..default()
+    });
+    let mirror = materials.add(StandardMaterial {
+        // Dark tinted glass, not a true reflector: a metallic surface
+        // mirrored the sky env-map as a blown-out white rectangle.
+        base_color: Color::srgb(0.05, 0.08, 0.12),
+        metallic: 0.2,
+        perceptual_roughness: 0.30,
+        emissive: LinearRgba::rgb(0.01, 0.025, 0.05),
+        ..default()
+    });
+    let screen = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.010, 0.016, 0.028),
+        perceptual_roughness: 0.25,
+        emissive: LinearRgba::rgb(0.0, 0.04, 0.09),
+        ..default()
+    });
+
+    // (size, position, rotation_z, material)
+    let mut parts: Vec<(Vec3, Vec3, f32, Handle<StandardMaterial>)> = vec![
+        // Roof panel / headliner and windshield header beam.
+        (Vec3::new(1.75, 0.04, 1.56), Vec3::new(-0.02, 1.385, 0.0), 0.0, headliner.clone()),
+        (Vec3::new(0.16, 0.08, 1.52), Vec3::new(0.84, 1.335, 0.0), 0.0, headliner.clone()),
+        // Rear-view mirror + stem.
+        (Vec3::new(0.03, 0.065, 0.22), Vec3::new(0.88, 1.22, 0.30), 0.0, mirror.clone()),
+        (Vec3::new(0.03, 0.05, 0.04), Vec3::new(0.89, 1.27, 0.30), 0.0, leather.clone()),
+        // Dash-top pad + centre infotainment screen.
+        (Vec3::new(0.38, 0.05, 1.46), Vec3::new(1.20, 0.875, 0.0), 0.0, leather.clone()),
+        (Vec3::new(0.03, 0.13, 0.26), Vec3::new(1.16, 0.905, 0.38), 0.16, screen.clone()),
+    ];
+    for side in [-1.0f32, 1.0] {
+        parts.extend([
+            // A-pillar: dash corner up to the header.
+            (Vec3::new(0.07, 0.70, 0.09), Vec3::new(0.96, 1.06, side * 0.72), 0.72, leather.clone()),
+            // Sun visor, front edge tilted down.
+            (Vec3::new(0.24, 0.02, 0.44), Vec3::new(0.76, 1.285, side * 0.41), -0.42, headliner.clone()),
+            // Door card + armrest accent (the GLB door cards are hidden
+            // with their exterior door parents in first person).
+            (Vec3::new(1.55, 0.48, 0.06), Vec3::new(0.28, 0.68, side * 0.80), 0.0, leather.clone()),
+            (Vec3::new(0.95, 0.05, 0.09), Vec3::new(0.28, 0.74, side * 0.755), 0.0, accent.clone()),
+            // Side mirror housing + glass (concept reference).
+            (Vec3::new(0.06, 0.12, 0.21), Vec3::new(1.22, 0.99, side * 0.86), 0.0, leather.clone()),
+            (Vec3::new(0.02, 0.10, 0.19), Vec3::new(1.185, 0.99, side * 0.86), 0.0, mirror.clone()),
+            // Window top rail + B-pillar frame the side glass opening.
+            (Vec3::new(1.55, 0.055, 0.06), Vec3::new(0.02, 1.285, side * 0.77), 0.0, leather.clone()),
+            (Vec3::new(0.08, 0.78, 0.07), Vec3::new(-0.58, 0.96, side * 0.78), 0.0, leather.clone()),
+        ]);
+    }
+
+    commands
+        .spawn((CabinRoot, Transform::default(), Visibility::Hidden))
+        .with_children(|parent| {
+            for (size, pos, rot_z, material) in parts {
+                parent.spawn((
+                    Mesh3d(meshes.add(Cuboid::new(size.x, size.y, size.z))),
+                    MeshMaterial3d(material),
+                    Transform::from_translation(pos)
+                        .with_rotation(Quat::from_rotation_z(rot_z)),
+                ));
+            }
+        });
+}
+
 fn spawn_car_and_lights(
     commands: &mut Commands,
     assets: &AssetServer,
@@ -571,6 +673,8 @@ fn spawn_car_and_lights(
                     ));
                 });
         });
+
+    spawn_cabin(commands, meshes, materials);
 
     // Sun aligned with the HDRI sun. Mobile gets a single 1024 cascade
     // with hardware filtering; desktop keeps 4096 x 4 Gaussian.
@@ -842,14 +946,20 @@ fn sync_car(
     game: Res<Game>,
     mut roots: Query<&mut Transform, (With<CarRoot>, Without<CarTilt>)>,
     mut tilts: Query<&mut Transform, (With<CarTilt>, Without<CarRoot>)>,
+    mut cabins: Query<&mut Transform, (With<CabinRoot>, Without<CarRoot>, Without<CarTilt>)>,
 ) {
     let v = &game.vehicle;
     for mut t in &mut roots {
         t.translation = world(v.x, v.y) + Vec3::Y * 0.02;
         t.rotation = Quat::from_rotation_y(v.heading);
     }
+    let tilt = Quat::from_rotation_x(v.roll) * Quat::from_rotation_z(-v.pitch);
     for mut t in &mut tilts {
-        t.rotation = Quat::from_rotation_x(v.roll) * Quat::from_rotation_z(-v.pitch);
+        t.rotation = tilt;
+    }
+    for mut t in &mut cabins {
+        t.translation = world(v.x, v.y) + Vec3::Y * 0.02;
+        t.rotation = Quat::from_rotation_y(v.heading) * tilt;
     }
 }
 
@@ -911,7 +1021,8 @@ fn sync_car_visibility(
     roots: Query<Entity, With<CarBody>>,
     children: Query<&Children>,
     names: Query<&Name>,
-    mut visibilities: Query<&mut Visibility>,
+    mut visibilities: Query<&mut Visibility, Without<CabinRoot>>,
+    mut cabins: Query<&mut Visibility, (With<CabinRoot>, Without<CarBody>)>,
     mut cache: Local<Option<(bool, Vec<(Entity, bool, bool)>)>>,
 ) {
     // The GLB node tree is static once loaded; walking it (and cloning
@@ -945,6 +1056,14 @@ fn sync_car_visibility(
         return;
     }
     *applied_chase = game.chase_cam;
+    // Procedural cabin only in first person; chase cam uses GLB bodywork.
+    for mut visibility in &mut cabins {
+        *visibility = if game.chase_cam {
+            Visibility::Hidden
+        } else {
+            Visibility::Visible
+        };
+    }
     for (entity, is_root, cockpit) in parts.iter() {
         if let Ok(mut visibility) = visibilities.get_mut(*entity) {
             let wanted = if game.chase_cam || *is_root || *cockpit {
@@ -2516,6 +2635,16 @@ fn sync_menu_ui(
 /// positive RotY would read counter-clockwise from the driver's seat.
 /// A positive (rightward, clockwise) touch-wheel angle therefore spins
 /// as RotY(-angle).
+///
+/// Centre alignment: the GLB parent (InteriorSteeringCylinder) matrix is
+/// baked with the wheel turned ~14 degrees -- composing parent * child
+/// matrices puts the spoke axis (local +X) at world (0.966, -0.096,
+/// 0.241) in GLB space, i.e. tilted 13.9 degrees from horizontal, and
+/// the top-centre marker 13.9 degrees off vertical. That is why the
+/// centred wheel looked crooked. A constant +13.92-degree offset about
+/// the column axis levels it exactly (spoke axis -> (0.995, -0.096,
+/// 0.000), marker -> (-0.001, -0.012, 1.000)); the per-vehicle lock
+/// travel is unchanged, just re-centred.
 fn sync_steering_wheel(
     touch: Res<TouchState>,
     names: Query<(Entity, &Name)>,
@@ -2549,7 +2678,8 @@ fn sync_steering_wheel(
         return;
     }
     *applied_angle = angle_deg;
-    let spin = Quat::from_rotation_y(-angle_deg.to_radians());
+    const CENTRE_OFFSET_DEG: f32 = 13.92;
+    let spin = Quat::from_rotation_y((-angle_deg + CENTRE_OFFSET_DEG).to_radians());
     for (entity, base) in parts.iter() {
         if let Ok(mut transform) = transforms.get_mut(*entity) {
             transform.rotation = *base * spin;

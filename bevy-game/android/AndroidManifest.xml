@@ -10,10 +10,11 @@
     <application
         android:label="GRIP ZERO"
         android:icon="@mipmap/ic_launcher"
-        android:hasCode="false"
+        android:hasCode="true"
         android:extractNativeLibs="true">
         <activity
-            android:name="android.app.NativeActivity"
+            android:name="com.easternkite.gripzero.GripZeroActivity"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|keyboardHidden|screenSize"
             android:exported="true">
