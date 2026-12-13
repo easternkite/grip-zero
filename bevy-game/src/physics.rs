@@ -360,6 +360,11 @@ pub struct Vehicle {
     pub tcs_factor: f32,
     /// Torque-converter lock-up clutch engaged.
     pub lockup: bool,
+    /// Hard rev-limiter fuel cut currently active (manual mode bounce;
+    /// audio/HUD read this so the cut is audible, not just felt).
+    pub limiter_cut: bool,
+    /// Seconds remaining in the current limiter fuel cut.
+    pub limiter_timer: f32,
     /// Semi-trailer state when the spec carries one.
     pub trailer: Option<TrailerState>,
 }
@@ -507,6 +512,8 @@ impl Vehicle {
             kickdown_timer: 0.0,
             tcs_factor: 1.0,
             lockup: false,
+            limiter_cut: false,
+            limiter_timer: 0.0,
             trailer: spec.trailer.map(|t| TrailerState {
                 angle: 0.0,
                 yaw_rate: 0.0,
@@ -572,6 +579,17 @@ impl Vehicle {
     pub fn shift_down(&mut self) {
         self.mode = GearMode::Manual;
         let target = self.gear.saturating_sub(1).max(1);
+        // Over-rev protection: refuse a downshift that would spin the
+        // engine past the limiter (a real paddle box ignores the pull
+        // until road speed drops enough). Based on current rpm scaled
+        // by the ratio step, like the auto kickdown guard.
+        if target < self.gear {
+            let step = self.spec.gear_ratios[target - 1]
+                / self.spec.gear_ratios[self.gear - 1];
+            if self.rpm * step > self.spec.redline_rpm * 0.98 {
+                return;
+            }
+        }
         self.begin_shift(target);
     }
 
@@ -758,6 +776,18 @@ impl Vehicle {
             } else {
                 self.kickdown_timer = 0.0;
             }
+        } else if self.mode == GearMode::Manual
+            && self.selector == Selector::Drive
+            && self.shift_cooldown <= 0.0
+            && self.gear > 1
+            && speed < 3.0
+            && self.rpm < spec.idle_rpm + 300.0
+        {
+            // Manual-mode stall protection ONLY: at crawling speed with
+            // the engine about to lug/stall, step down one gear (like a
+            // real paddle box). No auto upshift ever happens in manual;
+            // holding a gear into the limiter is the driver's choice.
+            self.begin_shift(self.gear - 1);
         }
         // Torque interruption during a shift: full cut at the midpoint,
         // ramping back as the new clutch pack engages.
@@ -824,13 +854,27 @@ impl Vehicle {
         // Turbine (gearbox input) speed in rpm, signed with direction.
         let turbine_rpm = mean_omega * ratio * 60.0 / (2.0 * PI);
 
-        // Soft rev limiter + engine friction / pumping drag off-throttle.
+        // Rev limiter: soft torque taper approaching the redline, then
+        // a hard fuel cut at the redline under throttle so manual mode
+        // bounces off the limiter (rpm visibly/audibly dips and
+        // recovers) instead of sitting on a silent soft wall. The cut
+        // also unlocks the converter below so rpm can actually fall.
+        if self.limiter_timer > 0.0 {
+            self.limiter_timer = (self.limiter_timer - dt).max(0.0);
+        } else if self.rpm >= spec.redline_rpm * 0.99 && thr > 0.25 {
+            self.limiter_timer = 0.085;
+        }
+        self.limiter_cut = self.limiter_timer > 0.0;
         let limiter = ((spec.redline_rpm - self.rpm) / 300.0).clamp(0.0, 1.0);
-        let friction_t = (1.0 - thr) * (16.0 + 0.010 * self.rpm) * (spec.peak_torque_nm / 310.0);
+        let friction_t = (1.0 - thr) * (16.0 + 0.010 * self.rpm) * (spec.peak_torque_nm / 310.0)
+            + if self.limiter_cut { 90.0 * (spec.peak_torque_nm / 310.0) } else { 0.0 };
         // Pedal map: 30% pedal requests ~40% torque, as on a real
         // drive-by-wire sedan (linear torque request feels dead).
-        let engine_net_t =
-            self.engine_torque(self.rpm) * thr.powf(0.75) * limiter - friction_t;
+        let engine_net_t = if self.limiter_cut {
+            -friction_t
+        } else {
+            self.engine_torque(self.rpm) * thr.powf(0.75) * limiter - friction_t
+        };
         // Engine + converter rotating inertia (kg m^2).
         let engine_inertia = 0.14 + spec.peak_torque_nm / 4000.0;
 
@@ -866,12 +910,14 @@ impl Vehicle {
             // shifts, kickdown and hard acceleration.
             if self.lockup
                 && (self.shift_timer > 0.0
+                    || self.limiter_cut
                     || (thr > 0.88 && self.gear < 4)
                     || sr < 0.75
                     || speed < 6.0)
             {
                 self.lockup = false;
             } else if !self.lockup
+                && !self.limiter_cut
                 && self.shift_timer <= 0.0
                 && ((self.gear >= 3 && sr > 0.90 && thr < 0.80 && speed > 8.0)
                     // Cruise lock-up strategy: at light throttle the
@@ -1852,6 +1898,69 @@ mod tests {
             snow_angle > 10.0 && snow_angle > dry_angle + 3.0,
             "snow braking articulation {snow_angle} vs dry {dry_angle}"
         );
+    }
+
+    #[test]
+    fn manual_mode_holds_gear_and_bounces_off_limiter() {
+        // Manual 1st at full throttle: no auto upshift ever, rpm hits
+        // the limiter and the fuel cut makes it dip and recover
+        // (bounce), never exceeding the clamp.
+        let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 0.0);
+        v.mode = GearMode::Manual;
+        let mut max_rpm = 0.0f32;
+        let mut saw_cut = false;
+        let mut min_rpm_after_cut = f32::MAX;
+        for _ in 0..(14 * 60) {
+            v.step(Controls { throttle: 1.0, ..Default::default() }, &dry, 1.0 / 60.0);
+            assert_eq!(v.gear, 1, "manual mode auto-upshifted");
+            max_rpm = max_rpm.max(v.rpm);
+            if v.limiter_cut {
+                saw_cut = true;
+            }
+            if saw_cut {
+                min_rpm_after_cut = min_rpm_after_cut.min(v.rpm);
+            }
+        }
+        assert!(saw_cut, "limiter never cut (max rpm {max_rpm})");
+        assert!(max_rpm <= v.spec.redline_rpm * 1.03, "rpm over clamp {max_rpm}");
+        assert!(
+            min_rpm_after_cut < v.spec.redline_rpm * 0.97,
+            "no limiter bounce dip: min after cut {min_rpm_after_cut}"
+        );
+    }
+
+    #[test]
+    fn manual_downshift_over_rev_is_refused() {
+        // At high rpm in 3rd, a pull for 2nd would over-rev: refused.
+        // At moderate rpm the same pull is accepted.
+        let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 30.0);
+        v.mode = GearMode::Manual;
+        v.gear = 3;
+        v.rpm = 6_200.0;
+        v.shift_down();
+        assert_eq!(v.gear, 3);
+        assert!(v.pending_gear.is_none(), "over-rev downshift was accepted");
+        v.rpm = 3_000.0;
+        v.shift_down();
+        assert_eq!(v.pending_gear, Some(2), "legal downshift was refused");
+    }
+
+    #[test]
+    fn manual_stall_protection_downshifts_at_crawl_only() {
+        // Crawling in M3 with the engine lugging: steps down toward 1st.
+        let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 1.0);
+        v.mode = GearMode::Manual;
+        v.gear = 3;
+        v.rpm = v.spec.idle_rpm;
+        run(&mut v, Controls { brake: 0.6, ..Default::default() }, &dry, 4.0);
+        assert_eq!(v.gear, 1, "stall protection left gear at {}", v.gear);
+        // But at road speed manual holds the gear even off-throttle
+        // (no auto downshift map in manual).
+        let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 25.0);
+        v.mode = GearMode::Manual;
+        v.gear = 6;
+        run(&mut v, Controls::default(), &dry, 2.0);
+        assert_eq!(v.gear, 6, "manual auto-downshifted at road speed");
     }
 
 }

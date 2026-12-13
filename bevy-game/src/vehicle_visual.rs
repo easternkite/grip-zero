@@ -17,9 +17,18 @@ pub struct CabinRoot;
 /// so they do not block the road; hood/front clip stay visible.
 #[derive(Component)]
 pub struct ExteriorOnly;
-/// In-cockpit steering wheel, rotated by the touch-wheel angle.
+/// In-cockpit steering wheel, rotated by the touch-wheel angle
+/// about its column axis (tilt = column rake, spokes level at 0).
 #[derive(Component)]
-pub struct CockpitWheel;
+pub struct CockpitWheel {
+    pub tilt: f32,
+}
+/// Live instrument-cluster needle pivot (speed or rpm dial).
+#[derive(Component)]
+pub struct ClusterNeedle {
+    pub rpm: bool,
+    pub max: f32,
+}
 /// Procedural road wheel: steers (front) and spins with road speed.
 #[derive(Component)]
 pub struct VisualWheel {
@@ -552,11 +561,640 @@ pub fn spawn_trailer(
         });
 }
 
+/// Materials shared by the procedural cockpit (wheel / cluster / dash
+/// trim). All plain PBR, no clearcoat, so the mobile thermal profile
+/// is unchanged; emissive is kept low so ACES does not blow out.
+#[derive(Clone)]
+struct CabinMats {
+    headliner: Handle<StandardMaterial>,
+    leather: Handle<StandardMaterial>,
+    leather_dark: Handle<StandardMaterial>,
+    carbon: Handle<StandardMaterial>,
+    chrome: Handle<StandardMaterial>,
+    accent: Handle<StandardMaterial>,
+    stitch: Handle<StandardMaterial>,
+    mirror: Handle<StandardMaterial>,
+    screen: Handle<StandardMaterial>,
+    dial_face: Handle<StandardMaterial>,
+    tick: Handle<StandardMaterial>,
+    needle: Handle<StandardMaterial>,
+    button: Handle<StandardMaterial>,
+    button_glow: Handle<StandardMaterial>,
+}
+
+fn cabin_mats(materials: &mut Assets<StandardMaterial>, kind: VehicleKind) -> CabinMats {
+    let mut mat = |base: Color, roughness: f32, metallic: f32, emissive: LinearRgba| {
+        materials.add(StandardMaterial {
+            base_color: base,
+            perceptual_roughness: roughness,
+            metallic,
+            emissive,
+            ..default()
+        })
+    };
+    // Stitching / accent colour per vehicle: sport red sedan, silver
+    // SUV, muted grey bus, amber trailer truck.
+    let (stitch, accent) = match kind {
+        VehicleKind::SedanRwd => (
+            mat(Color::srgb(0.55, 0.04, 0.05), 0.6, 0.0, LinearRgba::rgb(0.25, 0.01, 0.01)),
+            mat(Color::srgb(0.42, 0.05, 0.07), 0.45, 0.2, LinearRgba::rgb(0.06, 0.0, 0.0)),
+        ),
+        VehicleKind::SuvAwd => (
+            mat(Color::srgb(0.65, 0.68, 0.72), 0.6, 0.0, LinearRgba::rgb(0.05, 0.05, 0.06)),
+            mat(Color::srgb(0.10, 0.22, 0.42), 0.45, 0.2, LinearRgba::rgb(0.0, 0.02, 0.06)),
+        ),
+        VehicleKind::Bus => (
+            mat(Color::srgb(0.30, 0.31, 0.33), 0.7, 0.0, LinearRgba::BLACK),
+            mat(Color::srgb(0.55, 0.38, 0.03), 0.55, 0.1, LinearRgba::rgb(0.05, 0.03, 0.0)),
+        ),
+        _ => (
+            mat(Color::srgb(0.60, 0.36, 0.05), 0.6, 0.0, LinearRgba::rgb(0.08, 0.04, 0.0)),
+            mat(Color::srgb(0.45, 0.28, 0.04), 0.5, 0.15, LinearRgba::rgb(0.04, 0.02, 0.0)),
+        ),
+    };
+    CabinMats {
+        headliner: mat(
+            Color::srgb(0.40, 0.41, 0.43),
+            0.95,
+            0.0,
+            LinearRgba::rgb(0.045, 0.045, 0.05),
+        ),
+        leather: mat(
+            Color::srgb(0.095, 0.098, 0.115),
+            0.58,
+            0.0,
+            LinearRgba::rgb(0.030, 0.030, 0.040),
+        ),
+        leather_dark: mat(
+            Color::srgb(0.058, 0.060, 0.072),
+            0.68,
+            0.0,
+            LinearRgba::rgb(0.018, 0.018, 0.026),
+        ),
+        carbon: mat(Color::srgb(0.045, 0.048, 0.058), 0.38, 0.55, LinearRgba::rgb(0.008, 0.008, 0.012)),
+        chrome: mat(Color::srgb(0.62, 0.65, 0.70), 0.24, 0.92, LinearRgba::rgb(0.055, 0.058, 0.065)),
+        accent,
+        stitch,
+        mirror: mat(
+            Color::srgb(0.05, 0.08, 0.12),
+            0.30,
+            0.2,
+            LinearRgba::rgb(0.01, 0.025, 0.05),
+        ),
+        screen: mat(
+            Color::srgb(0.010, 0.016, 0.028),
+            0.25,
+            0.0,
+            LinearRgba::rgb(0.0, 0.018, 0.045),
+        ),
+        dial_face: mat(
+            Color::srgb(0.016, 0.028, 0.048),
+            0.88,
+            0.0,
+            LinearRgba::rgb(0.008, 0.030, 0.060),
+        ),
+        tick: mat(
+            Color::srgb(0.85, 0.90, 0.95),
+            0.4,
+            0.0,
+            LinearRgba::rgb(0.75, 0.85, 0.95),
+        ),
+        needle: mat(
+            Color::srgb(0.75, 0.06, 0.05),
+            0.4,
+            0.0,
+            LinearRgba::rgb(0.95, 0.05, 0.02),
+        ),
+        button: mat(Color::srgb(0.025, 0.027, 0.035), 0.45, 0.3, LinearRgba::BLACK),
+        button_glow: mat(
+            Color::srgb(0.35, 0.75, 0.95),
+            0.4,
+            0.0,
+            LinearRgba::rgb(0.10, 0.45, 0.70),
+        ),
+    }
+}
+
+/// Cylinder segment between two points (rim arcs, spokes).
+fn seg(
+    parent: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    a: Vec3,
+    b: Vec3,
+    radius: f32,
+    material: Handle<StandardMaterial>,
+) {
+    let dir = b - a;
+    let len = dir.length().max(0.001);
+    parent.spawn((
+        Mesh3d(meshes.add(Cylinder::new(radius, len * 1.04).mesh().resolution(10))),
+        MeshMaterial3d(material),
+        Transform::from_translation((a + b) * 0.5)
+            .with_rotation(Quat::from_rotation_arc(Vec3::Y, dir / len)),
+    ));
+}
+
+/// Box stretched between two points in the wheel plane (tapered-look
+/// spokes): length along the segment, `width` across, `thick` in X.
+fn spoke(
+    parent: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    a: Vec3,
+    b: Vec3,
+    width: f32,
+    thick: f32,
+    material: Handle<StandardMaterial>,
+) {
+    let dir = b - a;
+    let len = dir.length().max(0.001);
+    parent.spawn((
+        Mesh3d(meshes.add(Cuboid::new(thick, len * 1.02, width))),
+        MeshMaterial3d(material),
+        Transform::from_translation((a + b) * 0.5)
+            .with_rotation(Quat::from_rotation_arc(Vec3::Y, dir / len)),
+    ));
+}
+
+fn cbox(
+    parent: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    size: Vec3,
+    pos: Vec3,
+    rot: Quat,
+    material: Handle<StandardMaterial>,
+) {
+    parent.spawn((
+        Mesh3d(meshes.add(Cuboid::new(size.x, size.y, size.z))),
+        MeshMaterial3d(material),
+        Transform::from_translation(pos).with_rotation(rot),
+    ));
+}
+
+/// Per-vehicle steering-wheel style (v0.3.1 cockpit redesign).
+struct WheelStyle {
+    radius: f32,
+    rim_tube: f32,
+    /// Bottom of the rim is squashed to this fraction of the radius
+    /// (flat-bottom sport wheel); 1.0 = round.
+    flat_bottom: f32,
+    /// 3 = sport three-spoke, 2 = bus/truck two-spoke.
+    spokes: u8,
+    paddles: bool,
+    buttons: bool,
+    stitching: bool,
+    carbon_top: bool,
+    /// Column tilt (rotation about Z; negative = top away from driver).
+    tilt: f32,
+}
+
+fn wheel_style(kind: VehicleKind) -> WheelStyle {
+    match kind {
+        VehicleKind::SedanRwd => WheelStyle {
+            radius: 0.185,
+            rim_tube: 0.0215,
+            flat_bottom: 0.76,
+            spokes: 3,
+            paddles: true,
+            buttons: true,
+            stitching: true,
+            carbon_top: true,
+            tilt: -0.30,
+        },
+        VehicleKind::SuvAwd => WheelStyle {
+            radius: 0.205,
+            rim_tube: 0.026,
+            flat_bottom: 0.88,
+            spokes: 3,
+            paddles: true,
+            buttons: true,
+            stitching: true,
+            carbon_top: false,
+            tilt: -0.34,
+        },
+        VehicleKind::VanFwd => WheelStyle {
+            radius: 0.210,
+            rim_tube: 0.024,
+            flat_bottom: 0.92,
+            spokes: 3,
+            paddles: false,
+            buttons: true,
+            stitching: false,
+            carbon_top: false,
+            tilt: -0.38,
+        },
+        VehicleKind::Bus => WheelStyle {
+            radius: 0.275,
+            rim_tube: 0.0175,
+            flat_bottom: 1.0,
+            spokes: 2,
+            paddles: false,
+            buttons: false,
+            stitching: false,
+            carbon_top: false,
+            tilt: -0.52,
+        },
+        VehicleKind::Trailer => WheelStyle {
+            radius: 0.255,
+            rim_tube: 0.023,
+            flat_bottom: 0.96,
+            spokes: 2,
+            paddles: false,
+            buttons: true,
+            stitching: true,
+            carbon_top: false,
+            tilt: -0.46,
+        },
+    }
+}
+
+/// Point on the rim centreline. Angle 0 = top centre, positive toward
+/// the driver's right (+Z). Flat-bottom squash applied below centre.
+fn rim_point(style: &WheelStyle, angle: f32) -> Vec3 {
+    let r = style.radius;
+    let mut y = r * angle.cos();
+    let z = r * angle.sin();
+    let floor = -r * style.flat_bottom;
+    if y < floor {
+        y = floor + (y - floor) * 0.20;
+    }
+    Vec3::new(0.0, y, z)
+}
+
+/// Build the detailed procedural steering wheel under `parent` at
+/// `pos` (car space). The wheel entity carries `CockpitWheel` and is
+/// spun about its column axis by the touch-wheel angle in main; at 0
+/// degrees the spokes are level. Composition follows the cockpit
+/// reference art: large rim framing the cluster, thick leather grip
+/// with thumb bulges, shaped spokes, padded hub with emblem, spoke
+/// buttons and (sedan/SUV) paddle shifters behind the rim.
+fn spawn_steering_wheel(
+    parent: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    mats: &CabinMats,
+    kind: VehicleKind,
+    pos: Vec3,
+) {
+    let style = wheel_style(kind);
+    let r = style.radius;
+    parent
+        .spawn((
+            CockpitWheel { tilt: style.tilt },
+            Transform::from_translation(pos)
+                .with_rotation(Quat::from_rotation_z(style.tilt)),
+            Visibility::default(),
+        ))
+        .with_children(|w| {
+            // Rim: segmented tube along the shaped centreline so the
+            // flat bottom and 10-and-2 grip bulges read as a real
+            // sport wheel instead of a plain torus "donut".
+            const SEGS: usize = 44;
+            for i in 0..SEGS {
+                let a0 = i as f32 * std::f32::consts::TAU / SEGS as f32;
+                let a1 = (i + 1) as f32 * std::f32::consts::TAU / SEGS as f32;
+                let mid = (a0 + a1) * 0.5;
+                // Grip bulges at 10 and 2 o'clock (angle ~ +/-0.95).
+                let bulge = |c: f32| (-((mid - c).powi(2)) / 0.10).exp();
+                let tube = style.rim_tube
+                    * (1.0 + 0.22 * (bulge(0.95) + bulge(-0.95) + bulge(std::f32::consts::TAU - 0.95)));
+                let material = if style.carbon_top && (mid < 0.55 || mid > std::f32::consts::TAU - 0.55) {
+                    mats.carbon.clone()
+                } else {
+                    mats.leather.clone()
+                };
+                seg(w, meshes, rim_point(&style, a0), rim_point(&style, a1), tube, material);
+            }
+            // Contrast stitching dashes on the driver face of the rim.
+            if style.stitching {
+                for i in 0..28 {
+                    let a = i as f32 * std::f32::consts::TAU / 28.0;
+                    if a > 2.55 && a < 3.75 {
+                        continue; // flat-bottom section: no stitch row
+                    }
+                    let p = rim_point(&style, a);
+                    cbox(
+                        w,
+                        meshes,
+                        Vec3::new(0.004, 0.017, 0.0045),
+                        Vec3::new(-style.rim_tube * 0.94, p.y, p.z),
+                        Quat::from_rotation_x(a + std::f32::consts::FRAC_PI_2),
+                        mats.stitch.clone(),
+                    );
+                }
+                // Centre stripe at 12 o'clock.
+                cbox(
+                    w,
+                    meshes,
+                    Vec3::new(style.rim_tube * 2.15, 0.020, 0.011),
+                    Vec3::new(0.0, r, 0.0),
+                    Quat::IDENTITY,
+                    mats.accent.clone(),
+                );
+            }
+            // Paddle shifters behind the rim (fixed to the wheel so
+            // they travel with it, like column paddles read in game).
+            if style.paddles {
+                for side in [-1.0f32, 1.0] {
+                    cbox(
+                        w,
+                        meshes,
+                        Vec3::new(0.010, r * 0.46, r * 0.21),
+                        Vec3::new(0.052, r * 0.16, side * r * 0.80),
+                        Quat::from_rotation_x(side * 0.18),
+                        mats.carbon.clone(),
+                    );
+                    // + / - marking in accent on the paddle face.
+                    cbox(
+                        w,
+                        meshes,
+                        Vec3::new(0.004, 0.006, r * 0.11),
+                        Vec3::new(0.045, r * 0.30, side * r * 0.80),
+                        Quat::IDENTITY,
+                        mats.button_glow.clone(),
+                    );
+                    if side > 0.0 {
+                        cbox(
+                            w,
+                            meshes,
+                            Vec3::new(0.004, r * 0.11, 0.006),
+                            Vec3::new(0.045, r * 0.30, side * r * 0.80),
+                            Quat::IDENTITY,
+                            mats.button_glow.clone(),
+                        );
+                    }
+                }
+            }
+            // Spokes: shaped arms from hub to rim, slightly dished
+            // (hub toward the driver). Level at 0 degrees.
+            let hub_r = r * 0.36;
+            if style.spokes == 3 {
+                for side in [-1.0f32, 1.0] {
+                    // Main horizontal arm + lower brace = sculpted look.
+                    spoke(
+                        w,
+                        meshes,
+                        Vec3::new(-0.018, -r * 0.04, side * hub_r * 0.55),
+                        Vec3::new(0.0, -r * 0.10, side * r * 0.94),
+                        r * 0.30,
+                        0.034,
+                        mats.leather.clone(),
+                    );
+                    spoke(
+                        w,
+                        meshes,
+                        Vec3::new(-0.014, -r * 0.30, side * hub_r * 0.45),
+                        Vec3::new(0.0, -r * 0.16, side * r * 0.90),
+                        r * 0.16,
+                        0.028,
+                        mats.carbon.clone(),
+                    );
+                    // Chrome trim line along the arm.
+                    spoke(
+                        w,
+                        meshes,
+                        Vec3::new(-0.038, -r * 0.20, side * hub_r * 0.60),
+                        Vec3::new(-0.030, -r * 0.24, side * r * 0.88),
+                        0.008,
+                        0.006,
+                        mats.chrome.clone(),
+                    );
+                }
+                // Bottom spoke with carbon insert + accent badge.
+                spoke(
+                    w,
+                    meshes,
+                    Vec3::new(-0.016, -hub_r * 0.55, 0.0),
+                    Vec3::new(0.0, -r * style.flat_bottom * 0.98, 0.0),
+                    r * 0.26,
+                    0.032,
+                    mats.leather.clone(),
+                );
+                cbox(
+                    w,
+                    meshes,
+                    Vec3::new(0.008, r * 0.30, r * 0.13),
+                    Vec3::new(-0.034, -r * 0.58, 0.0),
+                    Quat::IDENTITY,
+                    mats.carbon.clone(),
+                );
+                cbox(
+                    w,
+                    meshes,
+                    Vec3::new(0.006, r * 0.09, r * 0.16),
+                    Vec3::new(-0.040, -r * 0.70, 0.0),
+                    Quat::IDENTITY,
+                    mats.accent.clone(),
+                );
+            } else {
+                // Bus / truck: two broad, slightly drooped spokes.
+                for side in [-1.0f32, 1.0] {
+                    spoke(
+                        w,
+                        meshes,
+                        Vec3::new(-0.012, -r * 0.02, side * hub_r * 0.50),
+                        Vec3::new(0.0, -r * 0.22, side * r * 0.95),
+                        r * 0.34,
+                        0.038,
+                        mats.leather.clone(),
+                    );
+                }
+            }
+            // Spoke button pods with backlit dots.
+            if style.buttons {
+                for side in [-1.0f32, 1.0] {
+                    cbox(
+                        w,
+                        meshes,
+                        Vec3::new(0.016, r * 0.30, r * 0.34),
+                        Vec3::new(-0.042, -r * 0.10, side * r * 0.58),
+                        Quat::from_rotation_x(side * -0.06),
+                        mats.button.clone(),
+                    );
+                    for i in 0..3 {
+                        cbox(
+                            w,
+                            meshes,
+                            Vec3::new(0.005, 0.009, 0.009),
+                            Vec3::new(
+                                -0.052,
+                                -r * 0.10 + (i as f32 - 1.0) * r * 0.11,
+                                side * r * 0.58,
+                            ),
+                            Quat::IDENTITY,
+                            mats.button_glow.clone(),
+                        );
+                    }
+                }
+            }
+            // Hub: padded airbag cover (scaled sphere) over a
+            // cylinder boss, chrome ring and winged emblem.
+            w.spawn((
+                Mesh3d(meshes.add(Cylinder::new(hub_r, 0.075).mesh().resolution(24))),
+                MeshMaterial3d(mats.leather_dark.clone()),
+                Transform::from_xyz(0.012, 0.0, 0.0)
+                    .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+            ));
+            w.spawn((
+                Mesh3d(meshes.add(Sphere::new(hub_r).mesh().ico(3).unwrap())),
+                MeshMaterial3d(mats.leather.clone()),
+                Transform::from_xyz(-0.026, 0.0, 0.0)
+                    .with_scale(Vec3::new(0.42, 0.88, 1.05)),
+            ));
+            w.spawn((
+                Mesh3d(meshes.add(Torus::new(0.007, hub_r * 0.60))),
+                MeshMaterial3d(mats.chrome.clone()),
+                Transform::from_xyz(-0.058, 0.0, 0.0)
+                    .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
+            ));
+            // Winged emblem: centre disc + swept wings.
+            w.spawn((
+                Mesh3d(meshes.add(Cylinder::new(hub_r * 0.26, 0.010).mesh().resolution(20))),
+                MeshMaterial3d(mats.chrome.clone()),
+                Transform::from_xyz(-0.062, 0.0, 0.0)
+                    .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+            ));
+            for side in [-1.0f32, 1.0] {
+                cbox(
+                    w,
+                    meshes,
+                    Vec3::new(0.006, 0.011, hub_r * 0.78),
+                    Vec3::new(-0.060, hub_r * 0.05, side * hub_r * 0.52),
+                    Quat::from_rotation_x(side * 0.22),
+                    mats.chrome.clone(),
+                );
+            }
+        });
+}
+
+/// Instrument cluster behind the wheel: dark digital panel, two
+/// ringed dials with tick marks and LIVE needles (speed / rpm, driven
+/// in main), a centre readout bar and a shift-light strip. This
+/// replaces the static "0" cluster texture the sedan GLB shipped.
+fn spawn_cluster(
+    parent: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    mats: &CabinMats,
+    pos: Vec3,
+    width: f32,
+    speed_max_kmh: f32,
+    rpm_max: f32,
+) {
+    let height = width * 0.40;
+    let dial_r = height * 0.40;
+    parent
+        .spawn((Transform::from_translation(pos), Visibility::default()))
+        .with_children(|c| {
+            // Hooded binnacle + screen.
+            cbox(
+                c,
+                meshes,
+                Vec3::new(0.055, height * 1.12, width * 1.04),
+                Vec3::new(0.018, 0.0, 0.0),
+                Quat::IDENTITY,
+                mats.leather_dark.clone(),
+            );
+            cbox(
+                c,
+                meshes,
+                Vec3::new(0.020, height, width),
+                Vec3::new(-0.012, 0.0, 0.0),
+                Quat::IDENTITY,
+                mats.screen.clone(),
+            );
+            // Chrome brow line over the cluster.
+            cbox(
+                c,
+                meshes,
+                Vec3::new(0.010, 0.008, width * 0.96),
+                Vec3::new(-0.026, height * 0.54, 0.0),
+                Quat::IDENTITY,
+                mats.chrome.clone(),
+            );
+            for (side, rpm, max) in [(-1.0f32, false, speed_max_kmh), (1.0, true, rpm_max)] {
+                let centre = Vec3::new(-0.030, -height * 0.02, side * width * 0.27);
+                // Dial face + chrome ring.
+                c.spawn((
+                    Mesh3d(meshes.add(Cylinder::new(dial_r, 0.012).mesh().resolution(28))),
+                    MeshMaterial3d(mats.dial_face.clone()),
+                    Transform::from_translation(centre)
+                        .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                ));
+                c.spawn((
+                    Mesh3d(meshes.add(Torus::new(0.0045, dial_r))),
+                    MeshMaterial3d(mats.chrome.clone()),
+                    Transform::from_translation(centre + Vec3::new(-0.008, 0.0, 0.0))
+                        .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
+                ));
+                // Ticks: 250-degree sweep, 0 at lower-left.
+                for i in 0..=10 {
+                    let frac = i as f32 / 10.0;
+                    let ang = (-125.0 + 250.0 * frac).to_radians();
+                    let dir = Vec3::new(0.0, ang.cos(), ang.sin());
+                    let major = i % 5 == 0;
+                    cbox(
+                        c,
+                        meshes,
+                        Vec3::new(0.004, dial_r * if major { 0.20 } else { 0.12 }, 0.004),
+                        centre + Vec3::new(-0.010, 0.0, 0.0) + dir * dial_r * 0.86,
+                        Quat::from_rotation_x(ang),
+                        if rpm && frac > 0.8 {
+                            mats.needle.clone()
+                        } else {
+                            mats.tick.clone()
+                        },
+                    );
+                }
+                // Live needle (pivot entity; main rotates it).
+                c.spawn((
+                    ClusterNeedle { rpm, max },
+                    Transform::from_translation(centre + Vec3::new(-0.016, 0.0, 0.0)),
+                    Visibility::default(),
+                ))
+                .with_children(|n| {
+                    cbox(
+                        n,
+                        meshes,
+                        Vec3::new(0.006, dial_r * 0.82, 0.011),
+                        Vec3::new(0.0, dial_r * 0.34, 0.0),
+                        Quat::IDENTITY,
+                        mats.needle.clone(),
+                    );
+                });
+                // Needle hub cap.
+                c.spawn((
+                    Mesh3d(meshes.add(Cylinder::new(dial_r * 0.14, 0.010).mesh().resolution(16))),
+                    MeshMaterial3d(mats.chrome.clone()),
+                    Transform::from_translation(centre + Vec3::new(-0.018, 0.0, 0.0))
+                        .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                ));
+            }
+            // Centre digital readout bar + shift-light strip.
+            cbox(
+                c,
+                meshes,
+                Vec3::new(0.006, height * 0.20, width * 0.16),
+                Vec3::new(-0.028, -height * 0.08, 0.0),
+                Quat::IDENTITY,
+                mats.button_glow.clone(),
+            );
+            for i in 0..5 {
+                cbox(
+                    c,
+                    meshes,
+                    Vec3::new(0.005, 0.010, width * 0.045),
+                    Vec3::new(-0.028, height * 0.38, (i as f32 - 2.0) * width * 0.07),
+                    Quat::IDENTITY,
+                    if i < 3 { mats.button_glow.clone() } else { mats.needle.clone() },
+                );
+            }
+        });
+}
+
 /// First-person cabin dressing per vehicle: roof/headliner, pillars,
-/// visors, mirrors, door cards -- and for the procedural vehicles a
-/// full dash with instrument cluster, centre screen and a steering
-/// wheel that turns with the touch wheel (the sedan's GLB interior
-/// already provides dash + wheel). Visible only in first person.
+/// visors, mirrors, door cards, dash with live instrument cluster and
+/// the detailed procedural steering wheel (v0.3.1: every vehicle,
+/// including the sedan -- its GLB wheel/cluster were the plain
+/// "donut" + static 0 readout Bennett rejected; the GLB dash shell
+/// stays underneath). Visible only in first person.
 pub fn spawn_cabin(
     commands: &mut Commands,
     scene_root: Entity,
@@ -564,58 +1202,69 @@ pub fn spawn_cabin(
     materials: &mut Assets<StandardMaterial>,
     kind: VehicleKind,
 ) {
-    let headliner = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.40, 0.41, 0.43),
-        perceptual_roughness: 0.95,
-        emissive: LinearRgba::rgb(0.045, 0.045, 0.05),
-        ..default()
-    });
-    let leather = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.070, 0.072, 0.082),
-        perceptual_roughness: 0.72,
-        emissive: LinearRgba::rgb(0.018, 0.018, 0.024),
-        ..default()
-    });
-    let accent = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.30, 0.050, 0.070),
-        perceptual_roughness: 0.60,
-        ..default()
-    });
-    let mirror = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.05, 0.08, 0.12),
-        metallic: 0.2,
-        perceptual_roughness: 0.30,
-        emissive: LinearRgba::rgb(0.01, 0.025, 0.05),
-        ..default()
-    });
-    let screen = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.010, 0.016, 0.028),
-        perceptual_roughness: 0.25,
-        emissive: LinearRgba::rgb(0.0, 0.04, 0.09),
-        ..default()
-    });
-    let dial = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.02, 0.03, 0.05),
-        perceptual_roughness: 0.3,
-        emissive: LinearRgba::rgb(0.10, 0.35, 0.55),
-        ..default()
-    });
+    let mats = cabin_mats(materials, kind);
+    let headliner = mats.headliner.clone();
+    let leather = mats.leather.clone();
+    let accent = mats.accent.clone();
+    let mirror = mats.mirror.clone();
+    let screen = mats.screen.clone();
 
     // Cabin geometry per vehicle, derived from the eye point so the
-    // framing matches the sedan's approved first-person composition:
-    // dash top just below the eye line, header above, pillars at the
-    // edges. (eye, dash_x, dash_y, half_width, roof_y, wheel_radius)
+    // framing matches the reference cockpit composition: wheel large
+    // in the lower frame framing the cluster, dash top just below the
+    // eye line, header above, pillars at the edges.
+    // (dash_x, dash_y, half_width, roof_y)
     let eye = eye_point(kind);
-    let (dash_x, dash_y, half_w, roof_y, wheel_r) = match kind {
-        VehicleKind::SedanRwd => (1.20, 0.875, 0.80, 1.385, 0.0),
-        VehicleKind::SuvAwd => (1.28, 1.08, 0.88, 1.66, 0.20),
-        VehicleKind::VanFwd => (1.45, 1.16, 0.92, 1.80, 0.21),
-        VehicleKind::Bus => (5.42, 1.62, 1.18, 2.86, 0.27),
-        VehicleKind::Trailer => (3.38, 1.58, 1.16, 2.92, 0.25),
+    let (dash_x, dash_y, half_w, roof_y) = match kind {
+        VehicleKind::SedanRwd => (1.20, 0.875, 0.80, 1.385),
+        VehicleKind::SuvAwd => (1.28, 1.08, 0.88, 1.66),
+        VehicleKind::VanFwd => (1.45, 1.16, 0.92, 1.80),
+        VehicleKind::Bus => (5.42, 1.62, 1.18, 2.86),
+        VehicleKind::Trailer => (3.38, 1.58, 1.16, 2.92),
+    };
+    // Wheel / cluster placement per vehicle (car space).
+    let driver_z = eye.z;
+    let (wheel_pos, cluster_pos, cluster_w, speed_max, rpm_max) = match kind {
+        VehicleKind::SedanRwd => (
+            Vec3::new(eye.x + 0.50, eye.y - 0.175, driver_z),
+            Vec3::new(eye.x + 0.80, eye.y - 0.095, driver_z),
+            0.44,
+            260.0,
+            7_000.0,
+        ),
+        VehicleKind::SuvAwd => (
+            Vec3::new(eye.x + 0.52, eye.y - 0.20, driver_z),
+            Vec3::new(dash_x - 0.30, dash_y + 0.08, driver_z),
+            0.50,
+            240.0,
+            6_800.0,
+        ),
+        VehicleKind::VanFwd => (
+            Vec3::new(eye.x + 0.54, eye.y - 0.21, driver_z),
+            Vec3::new(dash_x - 0.32, dash_y + 0.03, driver_z),
+            0.56,
+            200.0,
+            5_200.0,
+        ),
+        VehicleKind::Bus => (
+            Vec3::new(eye.x + 0.58, eye.y - 0.18, driver_z),
+            Vec3::new(dash_x - 0.34, eye.y - 0.27, driver_z),
+            0.66,
+            140.0,
+            2_600.0,
+        ),
+        VehicleKind::Trailer => (
+            Vec3::new(eye.x + 0.55, eye.y - 0.17, driver_z),
+            Vec3::new(dash_x - 0.32, eye.y - 0.25, driver_z),
+            0.60,
+            140.0,
+            2_500.0,
+        ),
     };
     if kind == VehicleKind::SedanRwd {
-        // The sedan cabin keeps its exact approved geometry (the GLB
-        // interior provides dash/wheel; this is roof/pillars/mirrors).
+        // Sedan cabin shell geometry (roof/pillars/mirrors) unchanged;
+        // the GLB dash stays, the new wheel + cluster sit in front of
+        // the GLB's plain wheel / static cluster.
         let parts: Vec<(Vec3, Vec3, f32, Handle<StandardMaterial>)> = vec![
             (Vec3::new(1.75, 0.04, 1.56), Vec3::new(-0.02, 1.385, 0.0), 0.0, headliner.clone()),
             (Vec3::new(0.16, 0.08, 1.52), Vec3::new(0.84, 1.335, 0.0), 0.0, headliner.clone()),
@@ -648,6 +1297,26 @@ pub fn spawn_cabin(
                             .with_rotation(Quat::from_rotation_z(rot_z)),
                     ));
                 }
+                // Dash dressing: accent light strip, chrome trim line,
+                // air vents flanking the cluster, column shroud.
+                cbox(parent, meshes, Vec3::new(0.015, 0.010, 1.30),
+                     Vec3::new(1.02, 0.845, 0.0), Quat::IDENTITY, mats.button_glow.clone());
+                cbox(parent, meshes, Vec3::new(0.015, 0.008, 1.34),
+                     Vec3::new(1.03, 0.820, 0.0), Quat::IDENTITY, mats.chrome.clone());
+                for side in [-1.0f32, 1.0] {
+                    cbox(parent, meshes, Vec3::new(0.03, 0.075, 0.20),
+                         Vec3::new(1.04, 0.80, side * 0.52), Quat::IDENTITY, mats.leather_dark.clone());
+                    for i in 0..3 {
+                        cbox(parent, meshes, Vec3::new(0.008, 0.006, 0.18),
+                             Vec3::new(1.02, 0.78 + i as f32 * 0.022, side * 0.52),
+                             Quat::IDENTITY, mats.chrome.clone());
+                    }
+                }
+                cbox(parent, meshes, Vec3::new(0.34, 0.09, 0.16),
+                     Vec3::new(wheel_pos.x + 0.20, wheel_pos.y + 0.02, driver_z),
+                     Quat::from_rotation_z(-0.30), mats.leather_dark.clone());
+                spawn_cluster(parent, meshes, &mats, cluster_pos, cluster_w, speed_max, rpm_max);
+                spawn_steering_wheel(parent, meshes, &mats, kind, wheel_pos);
             });
         return;
     }
@@ -752,84 +1421,34 @@ pub fn spawn_cabin(
                         .with_rotation(Quat::from_rotation_z(rot_z)),
                 ));
             }
-            if wheel_r > 0.0 {
-                // Dash face, instrument cluster with two dials, column
-                // and the steering wheel (turns with the touch wheel).
-                let driver_z = eye.z;
-                parent.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(0.30, 0.55, half_w * 2.0 - 0.10))),
-                    MeshMaterial3d(leather.clone()),
-                    Transform::from_translation(Vec3::new(dash_x - 0.05, dash_y - 0.30, 0.0)),
-                ));
-                parent.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(0.10, 0.20, 0.52))),
-                    MeshMaterial3d(leather.clone()),
-                    Transform::from_translation(Vec3::new(dash_x - 0.22, dash_y + 0.02, driver_z)),
-                ));
-                for dz in [-0.14f32, 0.14] {
-                    parent.spawn((
-                        Mesh3d(meshes.add(Cylinder::new(0.085, 0.03))),
-                        MeshMaterial3d(dial.clone()),
-                        Transform::from_translation(Vec3::new(
-                            dash_x - 0.28,
-                            dash_y + 0.03,
-                            driver_z + dz,
-                        ))
-                        .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
-                    ));
+            // Dash face + trim strip + vents.
+            parent.spawn((
+                Mesh3d(meshes.add(Cuboid::new(0.30, 0.55, half_w * 2.0 - 0.10))),
+                MeshMaterial3d(leather.clone()),
+                Transform::from_translation(Vec3::new(dash_x - 0.05, dash_y - 0.30, 0.0)),
+            ));
+            cbox(parent, meshes, Vec3::new(0.015, 0.010, half_w * 2.0 - 0.24),
+                 Vec3::new(dash_x - 0.21, dash_y - 0.06, 0.0), Quat::IDENTITY,
+                 mats.button_glow.clone());
+            cbox(parent, meshes, Vec3::new(0.015, 0.008, half_w * 2.0 - 0.20),
+                 Vec3::new(dash_x - 0.21, dash_y - 0.10, 0.0), Quat::IDENTITY,
+                 mats.chrome.clone());
+            for side in [-1.0f32, 1.0] {
+                cbox(parent, meshes, Vec3::new(0.03, 0.08, 0.22),
+                     Vec3::new(dash_x - 0.20, dash_y - 0.02, side * (half_w - 0.28)),
+                     Quat::IDENTITY, mats.leather_dark.clone());
+                for i in 0..3 {
+                    cbox(parent, meshes, Vec3::new(0.008, 0.006, 0.20),
+                         Vec3::new(dash_x - 0.22, dash_y - 0.045 + i as f32 * 0.024,
+                                   side * (half_w - 0.28)),
+                         Quat::IDENTITY, mats.chrome.clone());
                 }
-                let wheel_pos = Vec3::new(eye.x + 0.52, eye.y - 0.20, driver_z);
-                // Column from dash to wheel centre.
-                parent.spawn((
-                    Mesh3d(meshes.add(Cylinder::new(0.035, 0.55))),
-                    MeshMaterial3d(leather.clone()),
-                    Transform::from_translation(Vec3::new(
-                        wheel_pos.x + 0.24,
-                        wheel_pos.y + 0.05,
-                        driver_z,
-                    ))
-                    .with_rotation(Quat::from_rotation_z(1.25)),
-                ));
-                parent
-                    .spawn((
-                        CockpitWheel,
-                        Transform::from_translation(wheel_pos)
-                            .with_rotation(Quat::from_rotation_z(0.32)),
-                        Visibility::default(),
-                    ))
-                    .with_children(|w| {
-                        // Rim torus in the YZ plane (normal = +X).
-                        w.spawn((
-                            Mesh3d(meshes.add(Torus::new(0.028, wheel_r))),
-                            MeshMaterial3d(leather.clone()),
-                            Transform::from_rotation(Quat::from_rotation_y(
-                                std::f32::consts::FRAC_PI_2,
-                            )),
-                        ));
-                        // Spokes + hub + top marker.
-                        w.spawn((
-                            Mesh3d(meshes.add(Cuboid::new(0.035, 0.055, wheel_r * 1.9))),
-                            MeshMaterial3d(leather.clone()),
-                            Transform::from_xyz(0.0, -wheel_r * 0.18, 0.0),
-                        ));
-                        w.spawn((
-                            Mesh3d(meshes.add(Cuboid::new(0.035, wheel_r * 0.95, 0.055))),
-                            MeshMaterial3d(leather.clone()),
-                            Transform::from_xyz(0.0, -wheel_r * 0.45, 0.0),
-                        ));
-                        w.spawn((
-                            Mesh3d(meshes.add(Cylinder::new(0.075, 0.07))),
-                            MeshMaterial3d(accent.clone()),
-                            Transform::from_rotation(Quat::from_rotation_z(
-                                std::f32::consts::FRAC_PI_2,
-                            )),
-                        ));
-                        w.spawn((
-                            Mesh3d(meshes.add(Cuboid::new(0.04, 0.07, 0.05))),
-                            MeshMaterial3d(accent.clone()),
-                            Transform::from_xyz(0.0, wheel_r, 0.0),
-                        ));
-                    });
             }
+            // Column shroud from dash to wheel centre.
+            cbox(parent, meshes, Vec3::new(0.42, 0.07, 0.13),
+                 Vec3::new(wheel_pos.x + 0.24, wheel_pos.y - 0.01, driver_z),
+                 Quat::from_rotation_z(wheel_style(kind).tilt), mats.leather_dark.clone());
+            spawn_cluster(parent, meshes, &mats, cluster_pos, cluster_w, speed_max, rpm_max);
+            spawn_steering_wheel(parent, meshes, &mats, kind, wheel_pos);
         });
 }

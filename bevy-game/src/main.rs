@@ -21,7 +21,9 @@ use bevy::prelude::*;
 use bevy::window::{PresentMode, PrimaryWindow};
 use std::collections::HashMap;
 use physics::*;
-use vehicle_visual::{CabinRoot, CockpitWheel, ExteriorOnly, TrailerRoot, VisualWheel};
+use vehicle_visual::{
+    CabinRoot, ClusterNeedle, CockpitWheel, ExteriorOnly, TrailerRoot, VisualWheel,
+};
 
 // Road length/width, surfaces, weather and objectives are stage
 // data now (see stage.rs); nothing stage-specific is hardcoded here.
@@ -1292,7 +1294,10 @@ fn is_cockpit_part(name: &str) -> bool {
     // pillars, glass, seats and exterior panels that would block the road.
     name == "BodyUnderside"
         || name.starts_with("InteriorDash")
-        || name.starts_with("InteriorSteering")
+        // Steering column shroud only: the GLB wheel itself is the
+        // plain "donut" replaced by the procedural sport wheel in
+        // first person (it still shows in chase view, see below).
+        || name == "InteriorSteeringCylinder"
         || name.starts_with("InteriorPedal")
         || name.starts_with("InteriorDoor")
         || matches!(name, "InteriorMid" | "InteriorFloor" | "InteriorFloormats")
@@ -1312,7 +1317,7 @@ fn sync_car_visibility(
     mut visibilities: Query<&mut Visibility, (Without<CabinRoot>, Without<ExteriorOnly>)>,
     mut cabins: Query<&mut Visibility, (With<CabinRoot>, Without<ExteriorOnly>)>,
     mut exteriors: Query<&mut Visibility, (With<ExteriorOnly>, Without<CabinRoot>)>,
-    mut cache: Local<Option<(u64, bool, Vec<(Entity, bool, bool)>)>>,
+    mut cache: Local<Option<(u64, bool, Vec<(Entity, bool, bool, bool)>)>>,
 ) {
     // Re-apply on camera-mode flips and scene rebuilds (new entities).
     let applied = cache.as_ref().map(|(generation, chase, _)| (*generation, *chase));
@@ -1345,11 +1350,11 @@ fn sync_car_visibility(
         let mut stack: Vec<(Entity, bool)> = roots.iter().map(|entity| (entity, true)).collect();
         let mut parts = Vec::new();
         while let Some((entity, is_root)) = stack.pop() {
-            let cockpit = names
-                .get(entity)
-                .map(|name| is_cockpit_part(name.as_str()))
-                .unwrap_or(false);
-            parts.push((entity, is_root, cockpit));
+            let name = names.get(entity).map(|n| n.as_str()).unwrap_or("");
+            let cockpit = is_cockpit_part(name);
+            let glb_wheel =
+                name.starts_with("InteriorSteeringWheel") || name == "InteriorSteeringEmblem";
+            parts.push((entity, is_root, cockpit, glb_wheel));
             if let Ok(entity_children) = children.get(entity) {
                 stack.extend(entity_children.iter().map(|child| (child, false)));
             }
@@ -1365,9 +1370,13 @@ fn sync_car_visibility(
     }
     let Some((_, applied_chase, parts)) = &mut *cache else { return };
     *applied_chase = game.chase_cam;
-    for (entity, is_root, cockpit) in parts.iter() {
+    for (entity, is_root, cockpit, glb_wheel) in parts.iter() {
         if let Ok(mut visibility) = visibilities.get_mut(*entity) {
-            let wanted = if game.chase_cam || *is_root || *cockpit {
+            let wanted = if *glb_wheel {
+                // Procedural sport wheel in first person; the GLB
+                // wheel remains for the chase-view interior.
+                if game.chase_cam { Visibility::Visible } else { Visibility::Hidden }
+            } else if game.chase_cam || *is_root || *cockpit {
                 Visibility::Visible
             } else {
                 Visibility::Hidden
@@ -1400,7 +1409,13 @@ fn update_hud(
         Selector::Park => "P".to_string(),
         Selector::Neutral => "N".to_string(),
         Selector::Reverse => "R".to_string(),
-        Selector::Drive => format!("D{}", v.gear),
+        Selector::Drive => {
+            if v.mode == GearMode::Manual {
+                format!("M{}", v.gear)
+            } else {
+                format!("D{}", v.gear)
+            }
+        }
     };
     let w = &v.wheels;
     for (part, mut text) in &mut parts {
@@ -1505,6 +1520,7 @@ enum ControlKind {
     Handbrake,
     PaddleMinus,
     PaddlePlus,
+    ModeToggle,
     Pause,
     Restart,
     Camera,
@@ -1537,6 +1553,13 @@ enum HudPart {
 #[derive(Component)]
 struct TouchRoot;
 
+/// AUTO/MANUAL toggle pill (glass node + label), laid out beside the
+/// paddle column; hit-tested as ControlKind::ModeToggle.
+#[derive(Component)]
+struct ModeToggleNode;
+#[derive(Component)]
+struct ModeToggleText;
+
 /// Marker for the HUD unit spans (" km/h" / " rpm") so the layout pass
 /// only rescales those TextSpans, not menu wordmark spans.
 #[derive(Component)]
@@ -1553,6 +1576,7 @@ struct Layout {
     handbrake: Rect,
     paddle_minus: Rect,
     paddle_plus: Rect,
+    mode_toggle: Rect,
     pause: Rect,
     restart: Rect,
     camera: Rect,
@@ -1589,6 +1613,11 @@ impl Layout {
             handbrake: place(838.0, 408.0, 220.0, 140.0, true, true),
             paddle_minus: place(16.0, 235.0, 86.0, 142.0, false, false),
             paddle_plus: place(1178.0, 235.0, 86.0, 142.0, true, false),
+            // AUTO/MANUAL toggle pill above the minus paddle, same
+            // left-edge column: always visible so manual mode is
+            // discoverable on touch (before v0.3.1 it was keyboard-M
+            // only, so phone players could never enter it).
+            mode_toggle: place(16.0, 116.0, 104.0, 100.0, false, false),
             pause: place(36.0, 24.0, 68.0, 68.0, false, false),
             restart: place(1096.0, 24.0, 68.0, 68.0, true, false),
             camera: place(1176.0, 24.0, 68.0, 68.0, true, false),
@@ -1604,6 +1633,7 @@ impl Layout {
             ControlKind::Handbrake => self.handbrake,
             ControlKind::PaddleMinus => self.paddle_minus,
             ControlKind::PaddlePlus => self.paddle_plus,
+            ControlKind::ModeToggle => self.mode_toggle,
             ControlKind::Pause => self.pause,
             ControlKind::Restart => self.restart,
             ControlKind::Camera => self.camera,
@@ -1800,6 +1830,27 @@ fn spawn_touch_ui(commands: &mut Commands, assets: &AssetServer) {
             control(root, ControlKind::Handbrake, "handbrake");
             control(root, ControlKind::PaddleMinus, "paddle_minus");
             control(root, ControlKind::PaddlePlus, "paddle_plus");
+            // AUTO/MANUAL toggle pill above the minus paddle.
+            root.spawn((
+                BackgroundColor(Color::srgba(0.03, 0.06, 0.10, 0.72)),
+                BorderColor::all(Color::srgba(0.22, 0.741, 0.973, 0.85)),
+                Node {
+                    border: UiRect::all(Val::Px(2.0)),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    ..rounded_node(layout.mode_toggle, 22.0)
+                },
+                ModeToggleNode,
+            ))
+            .with_children(|pill| {
+                pill.spawn((
+                    Text::new("AUTO"),
+                    TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(21.0), ..default() },
+                    TextColor(ACCENT),
+                    TextLayout { justify: Justify::Center, ..default() },
+                    ModeToggleText,
+                ));
+            });
             control(root, ControlKind::Pause, "btn_pause");
             control(root, ControlKind::Restart, "btn_restart");
             control(root, ControlKind::Camera, "btn_camera");
@@ -1845,6 +1896,7 @@ fn hit_test(state: &TouchState, game: &Game, pos: Vec2) -> Option<ControlKind> {
         ControlKind::Pause,
         ControlKind::Restart,
         ControlKind::Camera,
+        ControlKind::ModeToggle,
         ControlKind::PaddleMinus,
         ControlKind::PaddlePlus,
         ControlKind::Handbrake,
@@ -1882,6 +1934,7 @@ fn pointer_press(state: &mut TouchState, game: &mut Game, flow: &mut Flow, id: u
         ControlKind::Camera => game.chase_cam = !game.chase_cam,
         ControlKind::PaddleMinus => game.vehicle.shift_down(),
         ControlKind::PaddlePlus => game.vehicle.shift_up(),
+        ControlKind::ModeToggle => game.vehicle.toggle_mode(),
         ControlKind::Wheel => {
             let c = state.layout.wheel.center();
             state.last_pointer_angle = (pos.y - c.y).atan2(pos.x - c.x);
@@ -2020,7 +2073,10 @@ fn layout_touch_ui(
     mut state: ResMut<TouchState>,
     mut controls: Query<(&ControlNode, &mut Node, &mut ImageNode, &mut UiTransform, &mut Visibility)>,
     mut fills: Query<(&FillBar, &mut Node, &mut BackgroundColor, &mut Visibility), (Without<ControlNode>, Without<TouchRoot>)>,
-    mut texts: Query<(&HudPart, &mut Node, &mut TextFont, &mut Visibility), (Without<ControlNode>, Without<FillBar>)>,
+    mut texts: Query<(&HudPart, &mut Node, &mut TextFont, &mut Visibility, &mut TextColor), (Without<ControlNode>, Without<FillBar>, Without<ModeToggleText>, Without<ModeToggleNode>)>,
+    mut toggle: Query<(&mut Node, &mut BackgroundColor, &mut BorderColor), (With<ModeToggleNode>, Without<ControlNode>, Without<HudPart>, Without<FillBar>)>,
+    mut toggle_text: Query<(&mut Text, &mut TextFont, &mut TextColor), (With<ModeToggleText>, Without<HudPart>, Without<HudUnit>)>,
+    mut toggle_manual: Local<Option<bool>>,
     mut spans: Query<&mut TextFont, (With<HudUnit>, Without<HudPart>)>,
     mut root: Query<&mut Visibility, (With<TouchRoot>, Without<ControlNode>, Without<HudPart>)>,
     mut last_size: Local<Option<(u32, u32, usize, usize)>>,
@@ -2092,6 +2148,42 @@ fn layout_touch_ui(
         }
     }
 
+    // AUTO/MANUAL pill: geometry on relayout, label/colour on change.
+    for (mut node, mut bg, mut border) in &mut toggle {
+        if relayout {
+            *node = Node {
+                border: UiRect::all(Val::Px(2.0 * s)),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..rounded_node(layout.mode_toggle, 22.0 * s)
+            };
+        }
+        let wanted_bg = if manual {
+            Color::srgba(0.16, 0.09, 0.02, 0.78)
+        } else {
+            Color::srgba(0.03, 0.06, 0.10, 0.72)
+        };
+        if bg.0 != wanted_bg {
+            bg.0 = wanted_bg;
+            *border = BorderColor::all(if manual {
+                Color::srgba(0.98, 0.65, 0.10, 0.95)
+            } else {
+                Color::srgba(0.22, 0.741, 0.973, 0.85)
+            });
+        }
+    }
+    if *toggle_manual != Some(manual) || relayout {
+        *toggle_manual = Some(manual);
+        for (mut text, mut font, mut color) in &mut toggle_text {
+            let label = if manual { "MANUAL" } else { "AUTO" };
+            if **text != label {
+                **text = label.to_string();
+            }
+            font.font_size = bevy::text::FontSize::Px(if manual { 19.0 } else { 22.0 } * s);
+            color.0 = if manual { Color::srgb(0.98, 0.65, 0.10) } else { ACCENT };
+        }
+    }
+
     // Fill bars: pedal tracks baked into the art, rpm bar inside the HUD pill.
     let gas_track = Rect::new(
         layout.gas.min.x + layout.gas.width() * 0.224,
@@ -2111,7 +2203,7 @@ fn layout_touch_ui(
         layout.hud.max.x - 64.0 * s,
         layout.hud.max.y - 11.0 * s,
     );
-    let rpm_frac = (game.vehicle.rpm / 7000.0).clamp(0.0, 1.0);
+    let rpm_frac = (game.vehicle.rpm / game.vehicle.spec.redline_rpm).clamp(0.0, 1.0);
     for (fill, mut node, mut bg, mut vis) in &mut fills {
         // The rpm fill/track are root-level (not under TouchRoot), so
         // hide them explicitly outside gameplay or a thin bar remnant
@@ -2136,9 +2228,9 @@ fn layout_touch_ui(
             6.0 * s,
         );
         if fill.0 == FillKind::Rpm {
-            bg.0 = if game.vehicle.rpm > 6500.0 {
+            bg.0 = if rpm_frac > 0.96 {
                 Color::srgb(0.94, 0.27, 0.27)
-            } else if game.vehicle.rpm > 5500.0 {
+            } else if rpm_frac > 0.82 {
                 Color::srgb(0.98, 0.65, 0.10)
             } else {
                 ACCENT
@@ -2146,7 +2238,14 @@ fn layout_touch_ui(
         }
     }
 
-    for (part, mut node, mut font, mut vis) in &mut texts {
+    for (part, mut node, mut font, mut vis, mut color) in &mut texts {
+        if matches!(part, HudPart::Gear) {
+            // Amber M-gear in manual, accent D-gear in auto.
+            let wanted = if manual { Color::srgb(0.98, 0.65, 0.10) } else { ACCENT };
+            if color.0 != wanted {
+                color.0 = wanted;
+            }
+        }
         if !matches!(part, HudPart::Help) {
             let wanted = if in_game { Visibility::Inherited } else { Visibility::Hidden };
             if *vis != wanted {
@@ -3121,87 +3220,34 @@ fn sync_menu_ui(
     }
 }
 
-/// Rotate the in-cockpit 3D steering wheel by the same real angle as the
-/// virtual touch wheel.
+/// Rotate the in-cockpit 3D steering wheel by the same real angle as
+/// the virtual touch wheel, and drive the instrument-cluster needles.
 ///
-/// GLB facts (verified from the node matrices / mesh bounds): the wheel
-/// parts (InteriorSteeringWheel01-04, InteriorSteeringEmblem) are
-/// children of InteriorSteeringCylinder with a base rotation of
-/// RotX(+21.7 deg) -- the steering-column tilt -- and their geometry
-/// lies in the local XZ plane (width X, height Z, thin in Y), so the
-/// wheel-plane normal / column axis is the local Y axis. The previous
-/// code overwrote the transform with RotZ(angle), destroying the tilt
-/// and spinning the wheel about an in-plane axis (it yawed/flipped
-/// instead of turning). Compose instead: base_rotation * RotY(angle),
-/// which spins about the column axis while preserving the tilt.
-/// Sign: composing the GLB parent matrices, local +Y points back
-/// toward the driver (and local +X toward the car's left), so a
-/// positive RotY would read counter-clockwise from the driver's seat.
-/// A positive (rightward, clockwise) touch-wheel angle therefore spins
-/// as RotY(-angle).
-///
-/// Centre alignment: the GLB parent (InteriorSteeringCylinder) matrix is
-/// baked with the wheel turned ~14 degrees -- composing parent * child
-/// matrices puts the spoke axis (local +X) at world (0.966, -0.096,
-/// 0.241) in GLB space, i.e. tilted 13.9 degrees from horizontal, and
-/// the top-centre marker 13.9 degrees off vertical. That is why the
-/// centred wheel looked crooked. A constant +13.92-degree offset about
-/// the column axis levels it exactly (spoke axis -> (0.995, -0.096,
-/// 0.000), marker -> (-0.001, -0.012, 1.000)); the per-vehicle lock
-/// travel is unchanged, just re-centred.
+/// v0.3.1: every vehicle (sedan included) uses the detailed
+/// procedural wheel from vehicle_visual; the sedan GLB wheel is
+/// hidden in first person. The wheel entity carries its column rake
+/// (`tilt`); spin composes tilt * RotX(angle) so rotation is about
+/// the column axis, spokes are level at 0 degrees, and a positive
+/// (rightward) touch angle reads clockwise from the driver's seat
+/// (top of rim moves right). Per-vehicle lock travel is unchanged --
+/// it comes from the touch wheel clamp, not from here.
 fn sync_steering_wheel(
     touch: Res<TouchState>,
-    flow: Res<Flow>,
-    names: Query<(Entity, &Name)>,
-    mut transforms: ParamSet<(
-        Query<&mut Transform, Without<CockpitWheel>>,
-        Query<&mut Transform, With<CockpitWheel>>,
-    )>,
-    mut cache: Local<Option<(u64, f32, Vec<(Entity, Quat)>)>>,
+    game: Res<Game>,
+    mut wheels: Query<(&CockpitWheel, &mut Transform), Without<ClusterNeedle>>,
+    mut needles: Query<(&ClusterNeedle, &mut Transform), Without<CockpitWheel>>,
 ) {
-    // Procedural cockpit wheel: spin about its column axis (local X
-    // after the tilt) by the touch-wheel angle. Positive angle =
-    // clockwise from the driver's seat = top of rim moves right.
-    {
-        let angle = touch.wheel_angle_deg.to_radians();
-        for mut t in &mut transforms.p1() {
-            t.rotation = Quat::from_rotation_z(0.32) * Quat::from_rotation_x(angle);
-        }
+    let angle = touch.wheel_angle_deg.to_radians();
+    for (wheel, mut t) in &mut wheels {
+        t.rotation = Quat::from_rotation_z(wheel.tilt) * Quat::from_rotation_x(angle);
     }
-    let mut transforms = transforms.p0();
-    // Cache the wheel entities and their base rotations once the GLB has
-    // loaded; scanning every named node every frame was wasted CPU.
-    let needs_build = match &*cache {
-        None => true,
-        Some((generation, _, parts)) => *generation != flow.scene_generation || parts.is_empty(),
-    };
-    if needs_build {
-        let mut parts = Vec::new();
-        for (entity, name) in &names {
-            let n = name.as_str();
-            if n.starts_with("InteriorSteeringWheel") || n == "InteriorSteeringEmblem" {
-                if let Ok(transform) = transforms.get(entity) {
-                    parts.push((entity, transform.rotation));
-                }
-            }
-        }
-        if parts.is_empty() {
-            return; // GLB scene not loaded yet.
-        }
-        *cache = Some((flow.scene_generation, f32::NAN, parts));
-    }
-    let Some((_, applied_angle, parts)) = &mut *cache else { return };
-    let angle_deg = touch.wheel_angle_deg;
-    if (*applied_angle - angle_deg).abs() < 0.01 {
-        return;
-    }
-    *applied_angle = angle_deg;
-    const CENTRE_OFFSET_DEG: f32 = 13.92;
-    let spin = Quat::from_rotation_y((-angle_deg + CENTRE_OFFSET_DEG).to_radians());
-    for (entity, base) in parts.iter() {
-        if let Ok(mut transform) = transforms.get_mut(*entity) {
-            transform.rotation = *base * spin;
-        }
+    // Cluster needles: 250-degree sweep, 0 at lower-left, max at
+    // lower-right, matching the tick layout in vehicle_visual.
+    let v = &game.vehicle;
+    for (needle, mut t) in &mut needles {
+        let value = if needle.rpm { v.rpm } else { v.speed_kmh() };
+        let frac = (value / needle.max).clamp(0.0, 1.0);
+        t.rotation = Quat::from_rotation_x((-125.0 + 250.0 * frac).to_radians());
     }
 }
 
@@ -3249,7 +3295,7 @@ mod responsive_ui_tests {
             let d = design_size(w, h);
             let l = Layout::compute(d.x, d.y);
             let rects = [l.wheel, l.gas, l.brake, l.handbrake, l.paddle_minus,
-                         l.paddle_plus, l.pause, l.restart, l.camera, l.hud];
+                         l.paddle_plus, l.mode_toggle, l.pause, l.restart, l.camera, l.hud];
             for r in rects {
                 assert!(r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= d.x + 0.5 && r.max.y <= d.y + 0.5,
                         "{w}x{h} rect {r:?} outside {d:?}");
@@ -3262,6 +3308,10 @@ mod responsive_ui_tests {
             assert!(!overlaps(l.handbrake, l.brake), "{w}x{h} handbrake/brake");
             assert!(!overlaps(l.handbrake, l.paddle_plus), "{w}x{h} handbrake/paddle");
             assert!(!overlaps(l.pause, l.paddle_minus), "{w}x{h} pause/paddle");
+            assert!(!overlaps(l.mode_toggle, l.pause), "{w}x{h} toggle/pause");
+            assert!(!overlaps(l.mode_toggle, l.paddle_minus), "{w}x{h} toggle/paddle");
+            assert!(!overlaps(l.mode_toggle, l.wheel), "{w}x{h} toggle/wheel");
+            assert!(!overlaps(l.mode_toggle, l.hud), "{w}x{h} toggle/hud");
             assert!(!overlaps(l.hud, l.pause) && !overlaps(l.hud, l.restart), "{w}x{h} hud/corners");
             assert!(!overlaps(l.wheel, l.gas) && !overlaps(l.wheel, l.brake), "{w}x{h} wheel/pedals");
         }

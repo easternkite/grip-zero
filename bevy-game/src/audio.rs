@@ -1116,7 +1116,12 @@ pub fn audio_system(
         current + (target - current) * (1.0 - (-rate * dt).exp())
     };
     state.rpm_smooth = approach(state.rpm_smooth, vehicle.rpm, 14.0);
-    let load_target = vehicle.throttle_actual.max(state.flare * 0.9);
+    // Limiter fuel cut drops the load layer so the bounce is audible.
+    let load_target = if vehicle.limiter_cut {
+        0.08
+    } else {
+        vehicle.throttle_actual.max(state.flare * 0.9)
+    };
     state.load_smooth = approach(state.load_smooth, load_target, 9.0);
     let engine_audible = matches!(screen, Screen::Countdown | Screen::Playing);
     let (mut light_vol, mut load_vol, engine_speed) = engine_mix(
