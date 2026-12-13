@@ -43,6 +43,49 @@ const MOBILE_FPS_GAME: f32 = 60.0;
 const MOBILE_FPS_MENU: f32 = 30.0;
 /// Render-scale levels for the dynamic thermal scaler (index = level).
 const MOBILE_RENDER_SCALES: [f32; 3] = [0.75, 0.65, 0.55];
+/// Responsive UI design frame (v0.2.3). Every menu/HUD node is authored
+/// in fixed design pixels that fit a 1280x720 frame (stage-select card
+/// row 4*262+3*18=1102 wide, ~602 tall with header/footer; result panel
+/// 472 wide, ~572 tall; pause/loading/countdown smaller). Bevy's
+/// `UiScale` is set to `min(window_w/1280, window_h/720)` so the design
+/// space the UI lays out in (`window / ui_scale`) is always at least
+/// 1280x720 -- wider on 19.5:9/21:9 phones, taller on 4:3 tablets --
+/// and nothing can clip at any aspect ratio. Before this, menus used
+/// raw fixed pixels: fine in the 1280x800 web embed, but a Galaxy
+/// S25 Ultra reports only ~891x411 logical px (3120x1440 at ~3.5x
+/// density), so the 1102px card row and ~572px result panel overflowed
+/// on every side. Touch controls keep their approved on-screen size:
+/// the HUD layout scale in design space times `ui_scale` equals the
+/// old `min(w/1280, h/800)` factor exactly (see tests).
+const UI_REF_W: f32 = 1280.0;
+const UI_REF_H: f32 = 720.0;
+
+fn ui_scale_for(window_w: f32, window_h: f32) -> f32 {
+    if window_w <= 0.0 || window_h <= 0.0 {
+        return 1.0;
+    }
+    (window_w / UI_REF_W).min(window_h / UI_REF_H)
+}
+
+/// Size of the design space UI nodes lay out in for this window.
+fn design_size(window_w: f32, window_h: f32) -> Vec2 {
+    let scale = ui_scale_for(window_w, window_h);
+    Vec2::new(window_w / scale, window_h / scale)
+}
+
+/// Keep `UiScale` matched to the window; writes only on an actual
+/// change so steady-state frames never trigger a UI relayout.
+fn responsive_ui_scale(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut ui_scale: ResMut<bevy::ui::UiScale>,
+) {
+    let Ok(window) = windows.single() else { return };
+    let wanted = ui_scale_for(window.width(), window.height());
+    if (ui_scale.0 - wanted).abs() > 0.0005 {
+        ui_scale.0 = wanted;
+    }
+}
+
 /// Physics rate on mobile (desktop/web keep 240 Hz).
 const MOBILE_PHYSICS_HZ: f32 = 120.0;
 const DESKTOP_PHYSICS_HZ: f32 = 240.0;
@@ -238,6 +281,11 @@ fn main() {
             primary_window: Some(Window {
                 title: "GRIP ZERO - Bevy PBR".into(),
                 resolution: (1280, 800).into(),
+                // Web: fill the embed / phone-browser viewport instead
+                // of a fixed 1280x800 canvas in the top-left corner, so
+                // the responsive UI scale sees the real aspect ratio.
+                // No effect on native platforms.
+                fit_canvas_to_parent: true,
                 // Explicit vsync; on mobile the frame pacer additionally
                 // caps rendering to 60 fps so a 120 Hz panel does not
                 // double GPU work (and heat) for no gameplay benefit.
@@ -276,7 +324,7 @@ fn main() {
         // Pace first so the sleep is counted in the frame delta and the
         // GPU gets a real idle gap every frame on mobile.
         .add_systems(First, pace_frame)
-        .add_systems(Update, (loading_step, style_car_materials, menu_input, touch_input, input_and_physics, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
+        .add_systems(Update, (responsive_ui_scale, loading_step, style_car_materials, menu_input, menu_tap_input, touch_input, input_and_physics, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
         .run();
 }
 
@@ -1243,14 +1291,17 @@ struct Layout {
 
 impl Default for Layout {
     fn default() -> Self {
-        Self::compute(1280.0, 800.0)
+        Self::compute(UI_REF_W, UI_REF_H)
     }
 }
 
 impl Layout {
-    /// Reference layout is authored at 1280x800 (landscape). Controls anchor
-    /// to their nearest screen edges so wider/taller windows keep thumbs in
-    /// the corners and the road view clear in the middle.
+    /// Reference layout is authored at 1280x800 (landscape) and evaluated
+    /// in UI design space (always >=1280x720, see `ui_scale_for`), so the
+    /// scale here stays in [0.9, 1.0] and rendered control size is
+    /// unchanged from the pre-responsive build. Controls anchor to their
+    /// nearest screen edges so wider/taller windows keep thumbs in the
+    /// corners and the road view clear in the middle.
     fn compute(w: f32, h: f32) -> Self {
         let s = (h / 800.0).min(w / 1280.0).clamp(0.45, 1.8);
         let place = |rx: f32, ry: f32, rw: f32, rh: f32, right: bool, bottom: bool| {
@@ -1265,12 +1316,12 @@ impl Layout {
             wheel: place(39.0, 416.0, 352.0, 352.0, false, true),
             gas: place(1062.0, 450.0, 176.0, 322.0, true, true),
             brake: place(872.0, 551.0, 176.0, 221.0, true, true),
-            handbrake: place(852.0, 408.0, 220.0, 140.0, true, true),
-            paddle_minus: place(16.0, 285.0, 86.0, 142.0, false, false),
-            paddle_plus: place(1178.0, 285.0, 86.0, 142.0, true, false),
-            pause: place(22.0, 21.0, 68.0, 68.0, false, false),
-            restart: place(1110.0, 21.0, 68.0, 68.0, true, false),
-            camera: place(1190.0, 21.0, 68.0, 68.0, true, false),
+            handbrake: place(838.0, 408.0, 220.0, 140.0, true, true),
+            paddle_minus: place(16.0, 235.0, 86.0, 142.0, false, false),
+            paddle_plus: place(1178.0, 235.0, 86.0, 142.0, true, false),
+            pause: place(36.0, 24.0, 68.0, 68.0, false, false),
+            restart: place(1096.0, 24.0, 68.0, 68.0, true, false),
+            camera: place(1176.0, 24.0, 68.0, 68.0, true, false),
             hud: Rect::new((w - hud_w) * 0.5, 18.0 * s, (w + hud_w) * 0.5, 90.0 * s),
         }
     }
@@ -1595,7 +1646,14 @@ fn touch_input(
         }
     }
     let dt = time.delta_secs().min(0.05);
-    let cursor = windows.single().ok().and_then(|w| w.cursor_position());
+    // Pointer positions arrive in window-logical pixels; the layout
+    // rects they are tested against are design pixels (window /
+    // ui_scale), so convert once here.
+    let to_design = windows
+        .single()
+        .map(|w| 1.0 / ui_scale_for(w.width(), w.height()))
+        .unwrap_or(1.0);
+    let cursor = windows.single().ok().and_then(|w| w.cursor_position()).map(|p| p * to_design);
 
     // Pointer press / release bookkeeping (touch + mouse fallback).
     for touch in touches.iter_just_pressed() {
@@ -1605,7 +1663,7 @@ fn touch_input(
             state.visible = true;
             continue;
         }
-        pointer_press(&mut state, &mut game, &mut flow, touch.id(), touch.position());
+        pointer_press(&mut state, &mut game, &mut flow, touch.id(), touch.position() * to_design);
     }
     for touch in touches.iter_just_released().chain(touches.iter_just_canceled()) {
         state.pointers.remove(&touch.id());
@@ -1623,7 +1681,7 @@ fn touch_input(
     // frames instead of allocating a fresh HashMap every frame).
     positions.clear();
     for touch in touches.iter() {
-        positions.insert(touch.id(), touch.position());
+        positions.insert(touch.id(), touch.position() * to_design);
     }
     if mouse.pressed(MouseButton::Left) {
         if let Some(pos) = cursor {
@@ -1691,14 +1749,15 @@ fn layout_touch_ui(
     flow: Res<Flow>,
     mut state: ResMut<TouchState>,
     mut controls: Query<(&ControlNode, &mut Node, &mut ImageNode, &mut UiTransform, &mut Visibility)>,
-    mut fills: Query<(&FillBar, &mut Node, &mut BackgroundColor), Without<ControlNode>>,
+    mut fills: Query<(&FillBar, &mut Node, &mut BackgroundColor, &mut Visibility), (Without<ControlNode>, Without<TouchRoot>)>,
     mut texts: Query<(&HudPart, &mut Node, &mut TextFont, &mut Visibility), (Without<ControlNode>, Without<FillBar>)>,
     mut spans: Query<&mut TextFont, (With<HudUnit>, Without<HudPart>)>,
     mut root: Query<&mut Visibility, (With<TouchRoot>, Without<ControlNode>, Without<HudPart>)>,
     mut last_size: Local<Option<(u32, u32, usize, usize)>>,
 ) {
     let Ok(window) = windows.single() else { return };
-    let layout = Layout::compute(window.width(), window.height());
+    let design = design_size(window.width(), window.height());
+    let layout = Layout::compute(design.x, design.y);
     state.layout = layout;
     // Rewriting every Node/TextFont each frame forces a full UI relayout
     // each frame. Node geometry and font sizes only depend on the window
@@ -1748,11 +1807,9 @@ fn layout_touch_ui(
             Rot2::IDENTITY
         };
         if kind == ControlKind::HudBar {
-            let wanted = if in_game || matches!(flow.screen, Screen::Paused | Screen::Finished) {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
+            // Hidden under the pause/result panels too: the pill used
+            // to show through behind the result title.
+            let wanted = if in_game { Visibility::Inherited } else { Visibility::Hidden };
             if *vis != wanted {
                 *vis = wanted;
             }
@@ -1785,8 +1842,14 @@ fn layout_touch_ui(
         layout.hud.max.y - 11.0 * s,
     );
     let rpm_frac = (game.vehicle.rpm / 7000.0).clamp(0.0, 1.0);
-    for (fill, mut node, mut bg) in &mut fills {
-        let _ = &fill;
+    for (fill, mut node, mut bg, mut vis) in &mut fills {
+        // The rpm fill/track are root-level (not under TouchRoot), so
+        // hide them explicitly outside gameplay or a thin bar remnant
+        // shows above the pause/result panels.
+        let wanted = if in_game { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != wanted {
+            *vis = wanted;
+        }
         let (track, value) = match fill.0 {
             FillKind::Gas => (gas_track, state.throttle),
             FillKind::Brake => (brake_track, state.brake),
@@ -1815,11 +1878,7 @@ fn layout_touch_ui(
 
     for (part, mut node, mut font, mut vis) in &mut texts {
         if !matches!(part, HudPart::Help) {
-            let wanted = if in_game || matches!(flow.screen, Screen::Paused | Screen::Finished) {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
+            let wanted = if in_game { Visibility::Inherited } else { Visibility::Hidden };
             if *vis != wanted {
                 *vis = wanted;
             }
@@ -1855,7 +1914,7 @@ fn layout_touch_ui(
                 font.font_size = bevy::text::FontSize::Px(15.0 * s);
             }
             HudPart::Help => {
-                *node = abs_node(Rect::new(0.0, window.height() - 36.0 * s, window.width(), window.height() - 8.0 * s));
+                *node = abs_node(Rect::new(0.0, design.y - 36.0 * s, design.x, design.y - 8.0 * s));
                 font.font_size = bevy::text::FontSize::Px(15.0 * s);
                 let wanted = if state.visible || !in_game { Visibility::Hidden } else { Visibility::Inherited };
                 if *vis != wanted {
@@ -1974,7 +2033,7 @@ fn overlay_root(layer: MenuLayer, alpha: f32, justify: JustifyContent) -> impl B
             align_items: AlignItems::Center,
             justify_content: justify,
             row_gap: Val::Px(18.0),
-            padding: UiRect::all(Val::Px(24.0)),
+            padding: UiRect::axes(Val::Px(40.0), Val::Px(24.0)),
             ..default()
         },
         BackgroundColor(Color::srgba(0.015, 0.03, 0.06, alpha)),
@@ -2118,6 +2177,15 @@ fn lock_glyph(parent: &mut ChildSpawnerCommands) {
         });
 }
 
+/// Stage-select card size in design px (4 across + 3 gaps + root
+/// padding must fit UI_REF_W; header + card + footer must fit UI_REF_H).
+const STAGE_CARD_W: f32 = 262.0;
+const STAGE_CARD_H: f32 = 378.0;
+/// Result panel width in design px (height is content-sized, ~572).
+const RESULT_PANEL_W: f32 = 472.0;
+/// Pause panel width in design px.
+const PAUSE_PANEL_W: f32 = 430.0;
+
 fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
     let font: Handle<Font> = assets.load("fonts/NotoSansKR-subset.ttf");
     let bold: Handle<Font> = assets.load("fonts/NotoSansKR-bold-subset.ttf");
@@ -2215,8 +2283,8 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                     };
                     row.spawn((
                         Node {
-                            width: Val::Px(262.0),
-                            height: Val::Px(378.0),
+                            width: Val::Px(STAGE_CARD_W),
+                            height: Val::Px(STAGE_CARD_H),
                             flex_direction: FlexDirection::Column,
                             border: UiRect::all(Val::Px(if unlocked { 2.0 } else { 1.0 })),
                             border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(20.0))),
@@ -2323,7 +2391,7 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
         .with_children(|root| {
             root.spawn((
                 Node {
-                    width: Val::Px(430.0),
+                    width: Val::Px(PAUSE_PANEL_W),
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::Center,
                     row_gap: Val::Px(16.0),
@@ -2352,7 +2420,7 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
         .with_children(|root| {
             root.spawn((
                 Node {
-                    width: Val::Px(472.0),
+                    width: Val::Px(RESULT_PANEL_W),
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::Center,
                     row_gap: Val::Px(16.0),
@@ -2481,6 +2549,54 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                 ));
             });
         });
+}
+
+/// Direct tap/click handling for menu buttons, independent of Bevy's
+/// picking backend: with a non-1.0 `UiScale` the picking hit test no
+/// longer lines up with the rendered buttons (verified in the web
+/// build at 2340x1080, UiScale 1.5: clicking the first stage card did
+/// nothing), which would leave the phone menus untappable. This uses
+/// the same low-level touch/mouse input as the driving controls and
+/// hit-tests the buttons' computed rects in physical pixels. The
+/// picking observers remain as a second path; `handle_menu_action`'s
+/// screen guards make a double fire harmless.
+#[allow(clippy::too_many_arguments)]
+fn menu_tap_input(
+    touches: Res<Touches>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    buttons: Query<(
+        &MenuButton,
+        &bevy::ui::ComputedNode,
+        &bevy::ui::UiGlobalTransform,
+        &bevy::camera::visibility::InheritedVisibility,
+    )>,
+    mut game: ResMut<Game>,
+    mut flow: ResMut<Flow>,
+    mut touch: ResMut<TouchState>,
+) {
+    if !matches!(flow.screen, Screen::StageSelect | Screen::Paused | Screen::Finished) {
+        return;
+    }
+    let Ok(window) = windows.single() else { return };
+    let mut presses: Vec<Vec2> = touches.iter_just_pressed().map(|t| t.position()).collect();
+    if mouse.just_pressed(MouseButton::Left) {
+        if let Some(pos) = window.cursor_position() {
+            presses.push(pos);
+        }
+    }
+    // ComputedNode rects/transforms are in physical pixels; pointer
+    // positions are window-logical.
+    let scale = window.scale_factor();
+    for pos in presses {
+        let point = pos * scale;
+        for (button, node, transform, visibility) in &buttons {
+            if visibility.get() && node.contains_point(*transform, point) {
+                handle_menu_action(button.0, &mut game, &mut flow, &mut touch);
+                return;
+            }
+        }
+    }
 }
 
 fn handle_menu_action(action: MenuAction, game: &mut Game, flow: &mut Flow, touch: &mut TouchState) {
@@ -2683,6 +2799,78 @@ fn sync_steering_wheel(
     for (entity, base) in parts.iter() {
         if let Ok(mut transform) = transforms.get_mut(*entity) {
             transform.rotation = *base * spin;
+        }
+    }
+}
+
+#[cfg(test)]
+mod responsive_ui_tests {
+    use super::*;
+
+    /// Logical window sizes across the phone/tablet/web matrix,
+    /// including the S25 Ultra's ~891x411 logical px (3120x1440
+    /// physical at ~3.5x density) that clipped in v0.2.2.
+    const MATRIX: [(f32, f32); 10] = [
+        (1920.0, 1080.0), // 16:9
+        (2160.0, 1080.0), // 18:9
+        (3120.0, 1440.0), // 19.5:9 S25 Ultra physical-as-logical (web)
+        (891.0, 411.0),   // 19.5:9 S25 Ultra logical dp (Android)
+        (2400.0, 1080.0), // 20:9
+        (2520.0, 1080.0), // 21:9
+        (1600.0, 1200.0), // 4:3 tablet
+        (1280.0, 800.0),  // web embed
+        (1280.0, 720.0),  // 16:9 small
+        (1280.0, 600.0),  // small-height landscape
+    ];
+
+    #[test]
+    fn design_space_always_fits_reference_frame() {
+        for (w, h) in MATRIX {
+            let d = design_size(w, h);
+            assert!(d.x >= UI_REF_W - 0.5 && d.y >= UI_REF_H - 0.5, "{w}x{h} -> {d:?}");
+            // Menu extents fit the reference frame, hence every window.
+            assert!(4.0 * STAGE_CARD_W + 3.0 * 18.0 + 2.0 * 40.0 <= UI_REF_W);
+            assert!(RESULT_PANEL_W + 2.0 * 40.0 <= UI_REF_W);
+            assert!(PAUSE_PANEL_W + 2.0 * 40.0 <= UI_REF_W);
+            // Stage select vertical stack: root padding 48 + header ~50
+            // + heading ~53 + card + footer ~19 + 3 row gaps of 18.
+            assert!(48.0 + 50.0 + 53.0 + STAGE_CARD_H + 19.0 + 54.0 <= UI_REF_H);
+        }
+    }
+
+    #[test]
+    fn touch_controls_inside_design_space_without_overlap() {
+        for (w, h) in MATRIX {
+            let d = design_size(w, h);
+            let l = Layout::compute(d.x, d.y);
+            let rects = [l.wheel, l.gas, l.brake, l.handbrake, l.paddle_minus,
+                         l.paddle_plus, l.pause, l.restart, l.camera, l.hud];
+            for r in rects {
+                assert!(r.min.x >= 0.0 && r.min.y >= 0.0 && r.max.x <= d.x + 0.5 && r.max.y <= d.y + 0.5,
+                        "{w}x{h} rect {r:?} outside {d:?}");
+            }
+            let overlaps = |a: Rect, b: Rect| {
+                a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
+            };
+            assert!(!overlaps(l.wheel, l.paddle_minus), "{w}x{h} wheel/paddle");
+            assert!(!overlaps(l.handbrake, l.gas), "{w}x{h} handbrake/gas");
+            assert!(!overlaps(l.handbrake, l.brake), "{w}x{h} handbrake/brake");
+            assert!(!overlaps(l.handbrake, l.paddle_plus), "{w}x{h} handbrake/paddle");
+            assert!(!overlaps(l.pause, l.paddle_minus), "{w}x{h} pause/paddle");
+            assert!(!overlaps(l.hud, l.pause) && !overlaps(l.hud, l.restart), "{w}x{h} hud/corners");
+            assert!(!overlaps(l.wheel, l.gas) && !overlaps(l.wheel, l.brake), "{w}x{h} wheel/pedals");
+        }
+    }
+
+    #[test]
+    fn rendered_touch_size_matches_pre_responsive_build() {
+        // Bennett's approved large wheel/pedals must not shrink: design
+        // size * ui_scale == old layout size at the same window.
+        for (w, h) in MATRIX {
+            let d = design_size(w, h);
+            let new_wheel = Layout::compute(d.x, d.y).wheel.width() * ui_scale_for(w, h);
+            let old_wheel = Layout::compute(w, h).wheel.width();
+            assert!((new_wheel - old_wheel).abs() < 1.0, "{w}x{h}: {new_wheel} vs {old_wheel}");
         }
     }
 }
