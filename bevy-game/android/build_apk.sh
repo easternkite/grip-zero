@@ -19,7 +19,10 @@ trap 'rm -rf "$STAGE"' EXIT
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}"
 
 echo "==> cargo ndk build (arm64-v8a, release)"
-cargo ndk -t arm64-v8a build --release --lib
+# --platform 26 matches minSdkVersion and is required for libaaudio
+# (cpal/rodio audio backend); the cargo-ndk default platform has no
+# libaaudio to link against.
+cargo ndk -t arm64-v8a --platform 26 build --release --lib
 SO="target/aarch64-linux-android/release/libgrip_zero_bevy.so"
 ls -lh "$SO"
 

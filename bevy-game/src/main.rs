@@ -3,10 +3,12 @@
 #[path = "physics.rs"]
 mod physics;
 
+mod audio;
 mod environment;
 mod stage;
 mod vehicle_visual;
 
+use bevy::audio::AddAudioSource;
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::{
@@ -292,6 +294,8 @@ fn main() {
             }),
             ..default()
         }))
+        // Synthesized PCM audio (src/audio.rs); no decoder features.
+        .add_audio_source::<audio::PcmSource>()
         // Scene lighting comes from the initial stage's weather data
         // (stage 1's daytime values reproduce the original look).
         .insert_resource(ClearColor({
@@ -310,6 +314,7 @@ fn main() {
             size: if MOBILE { 1024 } else if cfg!(target_arch = "wasm32") { 2048 } else { 4096 },
         })
         .insert_resource(Game::new(0))
+        .insert_resource(audio::AudioState::default())
         .insert_resource(TouchState::default())
         .insert_resource(Flow::default())
         .insert_resource(Thermal::default())
@@ -319,7 +324,7 @@ fn main() {
         // Pace first so the sleep is counted in the frame delta and the
         // GPU gets a real idle gap every frame on mobile.
         .add_systems(First, pace_frame)
-        .add_systems(Update, (responsive_ui_scale, loading_step, rebuild_scene, style_car_materials, menu_input, menu_tap_input, touch_input, input_and_physics, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
+        .add_systems(Update, (responsive_ui_scale, loading_step, rebuild_scene, style_car_materials, menu_input, menu_tap_input, touch_input, input_and_physics, audio::audio_system, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
         .run();
 }
 

@@ -17,8 +17,10 @@ name = "grip_zero_bevy"
 path = "src/main.rs"
 
 [dependencies]
-# No 2D/audio: smaller binary and fewer first-launch pipelines on mobile.
-bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui", "jpeg"] }
+# No 2D: smaller binary and fewer first-launch pipelines on mobile.
+# bevy_audio only (no ogg/mp3/wav decoders): all sound is synthesized
+# PCM generated at runtime in src/audio.rs.
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui", "jpeg", "bevy_audio"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { version = "0.20.1", default-features = false, features = ["android-native-activity"] }

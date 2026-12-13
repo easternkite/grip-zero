@@ -8,3 +8,5 @@
 
 - `fonts/NotoSansKR-subset.ttf`: subset of Noto Sans CJK KR (SIL Open Font
   License 1.1), glyphs limited to the menu strings + ASCII.
+- audio: no audio files; engine/SFX/BGM are original runtime synthesis
+  (src/audio.rs), see assets/audio/LICENSE.md.
