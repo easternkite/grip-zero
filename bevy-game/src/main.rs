@@ -5,6 +5,7 @@ mod physics;
 
 mod environment;
 mod stage;
+mod vehicle_visual;
 
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -18,6 +19,7 @@ use bevy::prelude::*;
 use bevy::window::{PresentMode, PrimaryWindow};
 use std::collections::HashMap;
 use physics::*;
+use vehicle_visual::{CabinRoot, CockpitWheel, ExteriorOnly, TrailerRoot, VisualWheel};
 
 // Road length/width, surfaces, weather and objectives are stage
 // data now (see stage.rs); nothing stage-specific is hardcoded here.
@@ -150,12 +152,39 @@ struct Flow {
     load_step: u8,
     load_frames: u32,
     car_loaded: bool,
+    /// Stage whose scene (environment + vehicle + weather) is built.
+    scene_stage: Option<usize>,
+    /// Bumped on every scene rebuild; per-scene caches key on it.
+    scene_generation: u64,
 }
 
 impl Default for Flow {
     fn default() -> Self {
-        Self { screen: Screen::Loading, stage: 0, countdown: 0.0, load_step: 0, load_frames: 0, car_loaded: false }
+        Self {
+            screen: Screen::Loading,
+            stage: 0,
+            countdown: 0.0,
+            load_step: 0,
+            load_frames: 0,
+            car_loaded: false,
+            scene_stage: None,
+            scene_generation: 0,
+        }
     }
+}
+
+/// Live stage scene: root entity (despawned wholesale on a stage
+/// switch), the road centreline gameplay poses from, and the
+/// mesh/material assets created for this scene (removed on rebuild
+/// so repeated switching does not leak assets).
+#[derive(Resource, Default)]
+struct SceneState {
+    root: Option<Entity>,
+    road: Option<environment::RoadCenterline>,
+    mesh_ids: Vec<bevy::asset::AssetId<Mesh>>,
+    material_ids: Vec<bevy::asset::AssetId<StandardMaterial>>,
+    pre_mesh_ids: Vec<bevy::asset::AssetId<Mesh>>,
+    pre_material_ids: Vec<bevy::asset::AssetId<StandardMaterial>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +208,8 @@ struct Game {
     cones: Vec<(f32, f32)>,
     hit_cones: Vec<bool>,
     chase_cam: bool,
+    /// Accumulated road-wheel spin angle for procedural wheels.
+    wheel_spin: f32,
 }
 
 impl Game {
@@ -207,6 +238,7 @@ impl Game {
             hit_cones: vec![false; cones.len()],
             cones,
             chase_cam: true,
+            wheel_spin: 0.0,
         }
     }
 }
@@ -216,18 +248,13 @@ struct CarRoot;
 #[derive(Component)]
 struct CarTilt;
 #[derive(Component)]
-struct ConeVisual(usize);
+struct ConeVisual;
 #[derive(Component)]
 struct BannerText;
 #[derive(Component)]
 struct MainCamera;
 #[derive(Component)]
 struct CarBody;
-/// Procedural closed-sedan cabin (roof, pillars, mirror, visors, door
-/// cards) shown only in first person; the GLB whitelist hides the real
-/// roof/pillars/glass, which read as an open-top convertible.
-#[derive(Component)]
-struct CabinRoot;
 
 #[bevy_main]
 fn main() {
@@ -287,16 +314,45 @@ fn main() {
         .insert_resource(Flow::default())
         .insert_resource(Thermal::default())
         .insert_resource(FramePacer::default())
+        .insert_resource(SceneState::default())
         .add_systems(Startup, setup)
         // Pace first so the sleep is counted in the frame delta and the
         // GPU gets a real idle gap every frame on mobile.
         .add_systems(First, pace_frame)
-        .add_systems(Update, (responsive_ui_scale, loading_step, style_car_materials, menu_input, menu_tap_input, touch_input, input_and_physics, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
+        .add_systems(Update, (responsive_ui_scale, loading_step, rebuild_scene, style_car_materials, menu_input, menu_tap_input, touch_input, input_and_physics, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
         .run();
 }
 
-fn world(x: f32, y: f32) -> Vec3 {
-    Vec3::new(x, 0.0, -y)
+/// World pose of the vehicle from course coordinates: centreline
+/// frame at `s`, lateral offset (physics +y = left = environment
+/// -lateral), yaw = tangent yaw + heading-relative-to-tangent, pitch
+/// from the centreline grade. Returns (position, yaw, pitch, banking).
+fn road_pose(
+    scene: &SceneState,
+    s: f32,
+    lateral: f32,
+    heading: f32,
+) -> (Vec3, f32, f32, f32) {
+    match &scene.road {
+        Some(road) => {
+            let frame = road.frame(s);
+            let pitch = frame
+                .tangent
+                .y
+                .atan2((frame.tangent.x * frame.tangent.x + frame.tangent.z * frame.tangent.z).sqrt());
+            (
+                road.point(s, -lateral, 0.02),
+                frame.yaw + heading,
+                pitch,
+                frame.banking_deg,
+            )
+        }
+        None => (Vec3::new(s, 0.02, -lateral), heading, 0.0, 0.0),
+    }
+}
+
+fn yaw_pitch_quat(yaw: f32, pitch: f32) -> Quat {
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch)
 }
 
 fn setup(mut commands: Commands, assets: Res<AssetServer>, mut images: ResMut<Assets<Image>>, mut thermal: ResMut<Thermal>) {
@@ -495,6 +551,151 @@ fn thermal_scaler(
 /// Staged startup: one heavy step every few frames while the loading
 /// screen animates, then hand over to stage select once the car scene
 /// has loaded.
+/// Snapshot mesh/material asset ids so the assets a scene creates can
+/// be removed again when the scene is rebuilt.
+fn capture_pre_assets(
+    scene: &mut SceneState,
+    meshes: &Assets<Mesh>,
+    materials: &Assets<StandardMaterial>,
+) {
+    scene.pre_mesh_ids = meshes.iter().map(|(id, _)| id).collect();
+    scene.pre_material_ids = materials.iter().map(|(id, _)| id).collect();
+}
+
+fn finish_asset_capture(
+    scene: &mut SceneState,
+    meshes: &Assets<Mesh>,
+    materials: &Assets<StandardMaterial>,
+) {
+    scene.mesh_ids = meshes
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| !scene.pre_mesh_ids.contains(id))
+        .collect();
+    scene.material_ids = materials
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| !scene.pre_material_ids.contains(id))
+        .collect();
+}
+
+/// Build the full stage scene (environment, vehicle, cabin, trailer,
+/// cones, gate, sun) under one root entity for the game's stage.
+fn spawn_stage_scene(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    game: &Game,
+    scene: &mut SceneState,
+) {
+    capture_pre_assets(scene, meshes, materials);
+    let root = commands
+        .spawn((Transform::default(), Visibility::default()))
+        .id();
+    scene.root = Some(root);
+    let road = environment::spawn_environment(
+        root,
+        commands,
+        assets,
+        meshes,
+        materials,
+        &game.stage,
+        &environment::EnvironmentConfig {
+            density: if MOBILE { 0.55 } else if cfg!(target_arch = "wasm32") { 0.85 } else { 1.0 },
+        },
+    );
+    spawn_car_and_lights(root, commands, assets, meshes, materials, game, &road);
+    scene.road = Some(road);
+    finish_asset_capture(scene, meshes, materials);
+}
+
+/// Apply a stage's weather/lighting to the persistent camera and
+/// global light resources (the sun itself respawns with the scene).
+fn apply_weather(
+    commands: &mut Commands,
+    assets: &AssetServer,
+    camera: Entity,
+    weather: &stage::WeatherDef,
+    clear: &mut ClearColor,
+    ambient: &mut GlobalAmbientLight,
+) {
+    let c = weather.clear_color_srgb;
+    clear.0 = Color::srgb(c[0], c[1], c[2]);
+    let a = weather.ambient_color_srgb;
+    ambient.color = Color::srgb(a[0], a[1], a[2]);
+    ambient.brightness = weather.ambient_brightness;
+    commands.entity(camera).insert((
+        Exposure { ev100: weather.exposure_ev100 },
+        Skybox {
+            image: Some(assets.load("environment_maps/sky_specular_rgb9e5.ktx2")),
+            brightness: weather.skybox_brightness,
+            ..default()
+        },
+        EnvironmentMapLight {
+            diffuse_map: assets.load("environment_maps/sky_diffuse_rgb9e5.ktx2"),
+            specular_map: assets.load("environment_maps/sky_specular_rgb9e5.ktx2"),
+            intensity: weather.env_intensity,
+            ..default()
+        },
+        DistanceFog {
+            color: Color::linear_rgb(
+                weather.fog_color_linear[0],
+                weather.fog_color_linear[1],
+                weather.fog_color_linear[2],
+            ),
+            falloff: FogFalloff::Exponential { density: weather.fog_density },
+            ..default()
+        },
+    ));
+}
+
+/// Stage switching: when the selected stage differs from the built
+/// scene, despawn the old scene wholesale (environment, vehicle,
+/// cabin, trailer, sun), drop its mesh/material assets, and build
+/// the new stage's scene + weather. Restarting the same stage does
+/// not rebuild.
+#[allow(clippy::too_many_arguments)]
+fn rebuild_scene(
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    game: Res<Game>,
+    mut flow: ResMut<Flow>,
+    mut scene: ResMut<SceneState>,
+    cameras: Query<Entity, With<MainCamera>>,
+    mut clear: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+) {
+    if flow.screen == Screen::Loading || flow.scene_stage == Some(flow.stage) {
+        return;
+    }
+    if let Some(root) = scene.root.take() {
+        commands.entity(root).despawn();
+    }
+    for id in scene.mesh_ids.drain(..) {
+        meshes.remove(id);
+    }
+    for id in scene.material_ids.drain(..) {
+        materials.remove(id);
+    }
+    scene.road = None;
+    spawn_stage_scene(&mut commands, &assets, &mut meshes, &mut materials, &game, &mut scene);
+    if let Ok(camera) = cameras.single() {
+        apply_weather(&mut commands, &assets, camera, &game.stage.weather, &mut clear, &mut ambient);
+    }
+    flow.scene_stage = Some(flow.stage);
+    flow.scene_generation += 1;
+    // Procedural vehicles are ready immediately; the sedan GLB flips
+    // this in style_car_materials once its scene has loaded.
+    flow.car_loaded = game.stage.vehicle != stage::VehicleKind::SedanRwd;
+    info!(
+        "grip-zero: scene rebuilt for stage {} ({})",
+        game.stage.id, game.stage.vehicle_label
+    );
+}
+
 fn loading_step(
     mut commands: Commands,
     assets: Res<AssetServer>,
@@ -502,6 +703,7 @@ fn loading_step(
     mut materials: ResMut<Assets<StandardMaterial>>,
     game: Res<Game>,
     mut flow: ResMut<Flow>,
+    mut scene: ResMut<SceneState>,
     mut cameras: Query<Entity, With<MainCamera>>,
 ) {
     if flow.screen != Screen::Loading {
@@ -510,21 +712,15 @@ fn loading_step(
     flow.load_frames += 1;
     match flow.load_step {
         0 if flow.load_frames >= 6 => {
-            environment::spawn_environment(
-                &mut commands,
-                &assets,
-                &mut meshes,
-                &mut materials,
-                &game.stage,
-                &environment::EnvironmentConfig {
-                    density: if MOBILE { 0.55 } else if cfg!(target_arch = "wasm32") { 0.85 } else { 1.0 },
-                },
-            );
+            // Environment + vehicle for the initial stage, under the
+            // scene root a later stage switch despawns wholesale.
+            spawn_stage_scene(&mut commands, &assets, &mut meshes, &mut materials, &game, &mut scene);
+            flow.scene_stage = Some(flow.stage);
+            flow.scene_generation += 1;
             flow.load_step = 1;
             flow.load_frames = 0;
         }
         1 if flow.load_frames >= 4 => {
-            spawn_car_and_lights(&mut commands, &assets, &mut meshes, &mut materials, &game);
             if let Ok(camera) = cameras.single_mut() {
                 upgrade_camera(&mut commands, &assets, camera, &game.stage.weather);
             }
@@ -544,106 +740,16 @@ fn loading_step(
     }
 }
 
-
-/// Closed-sedan cabin dressing for the first-person view, built from
-/// low-poly boxes in car space (+X forward, Y up, +Z right; driver eye
-/// at x 0.18, y 1.04). 22 entities / ~264 triangles / 5 materials, no
-/// extra lights -- negligible next to the GLB interior on mobile.
-/// Visible only in first person (see sync_car_visibility); in chase cam
-/// the real GLB bodywork provides the roof and pillars.
-fn spawn_cabin(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-) {
-    // Slight emissive lifts: the cabin interior receives almost no
-    // direct light, so unlit PBR surfaces read as flat black silhouettes.
-    let headliner = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.40, 0.41, 0.43),
-        perceptual_roughness: 0.95,
-        emissive: LinearRgba::rgb(0.045, 0.045, 0.05),
-        ..default()
-    });
-    let leather = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.070, 0.072, 0.082),
-        perceptual_roughness: 0.72,
-        emissive: LinearRgba::rgb(0.018, 0.018, 0.024),
-        ..default()
-    });
-    let accent = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.30, 0.050, 0.070),
-        perceptual_roughness: 0.60,
-        ..default()
-    });
-    let mirror = materials.add(StandardMaterial {
-        // Dark tinted glass, not a true reflector: a metallic surface
-        // mirrored the sky env-map as a blown-out white rectangle.
-        base_color: Color::srgb(0.05, 0.08, 0.12),
-        metallic: 0.2,
-        perceptual_roughness: 0.30,
-        emissive: LinearRgba::rgb(0.01, 0.025, 0.05),
-        ..default()
-    });
-    let screen = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.010, 0.016, 0.028),
-        perceptual_roughness: 0.25,
-        emissive: LinearRgba::rgb(0.0, 0.04, 0.09),
-        ..default()
-    });
-
-    // (size, position, rotation_z, material)
-    let mut parts: Vec<(Vec3, Vec3, f32, Handle<StandardMaterial>)> = vec![
-        // Roof panel / headliner and windshield header beam.
-        (Vec3::new(1.75, 0.04, 1.56), Vec3::new(-0.02, 1.385, 0.0), 0.0, headliner.clone()),
-        (Vec3::new(0.16, 0.08, 1.52), Vec3::new(0.84, 1.335, 0.0), 0.0, headliner.clone()),
-        // Rear-view mirror + stem.
-        (Vec3::new(0.03, 0.065, 0.22), Vec3::new(0.88, 1.22, 0.30), 0.0, mirror.clone()),
-        (Vec3::new(0.03, 0.05, 0.04), Vec3::new(0.89, 1.27, 0.30), 0.0, leather.clone()),
-        // Dash-top pad + centre infotainment screen.
-        (Vec3::new(0.38, 0.05, 1.46), Vec3::new(1.20, 0.875, 0.0), 0.0, leather.clone()),
-        (Vec3::new(0.03, 0.13, 0.26), Vec3::new(1.16, 0.905, 0.38), 0.16, screen.clone()),
-    ];
-    for side in [-1.0f32, 1.0] {
-        parts.extend([
-            // A-pillar: dash corner up to the header.
-            (Vec3::new(0.07, 0.70, 0.09), Vec3::new(0.96, 1.06, side * 0.72), 0.72, leather.clone()),
-            // Sun visor, front edge tilted down.
-            (Vec3::new(0.24, 0.02, 0.44), Vec3::new(0.76, 1.285, side * 0.41), -0.42, headliner.clone()),
-            // Door card + armrest accent (the GLB door cards are hidden
-            // with their exterior door parents in first person).
-            (Vec3::new(1.55, 0.48, 0.06), Vec3::new(0.28, 0.68, side * 0.80), 0.0, leather.clone()),
-            (Vec3::new(0.95, 0.05, 0.09), Vec3::new(0.28, 0.74, side * 0.755), 0.0, accent.clone()),
-            // Side mirror housing + glass (concept reference).
-            (Vec3::new(0.06, 0.12, 0.21), Vec3::new(1.22, 0.99, side * 0.86), 0.0, leather.clone()),
-            (Vec3::new(0.02, 0.10, 0.19), Vec3::new(1.185, 0.99, side * 0.86), 0.0, mirror.clone()),
-            // Window top rail + B-pillar frame the side glass opening.
-            (Vec3::new(1.55, 0.055, 0.06), Vec3::new(0.02, 1.285, side * 0.77), 0.0, leather.clone()),
-            (Vec3::new(0.08, 0.78, 0.07), Vec3::new(-0.58, 0.96, side * 0.78), 0.0, leather.clone()),
-        ]);
-    }
-
-    commands
-        .spawn((CabinRoot, Transform::default(), Visibility::Hidden))
-        .with_children(|parent| {
-            for (size, pos, rot_z, material) in parts {
-                parent.spawn((
-                    Mesh3d(meshes.add(Cuboid::new(size.x, size.y, size.z))),
-                    MeshMaterial3d(material),
-                    Transform::from_translation(pos)
-                        .with_rotation(Quat::from_rotation_z(rot_z)),
-                ));
-            }
-        });
-}
-
 fn spawn_car_and_lights(
+    root: Entity,
     commands: &mut Commands,
     assets: &AssetServer,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     game: &Game,
+    road: &environment::RoadCenterline,
 ) {
-    // Traffic cones.
+    // Traffic cones at their course (s, lateral) positions.
     let cone_mesh = meshes.add(Cone { radius: 0.35, height: 0.9 }.mesh().resolution(24));
     let cone_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.32, 0.05),
@@ -651,48 +757,59 @@ fn spawn_car_and_lights(
         emissive: LinearRgba::rgb(60.0, 11.0, 0.0),
         ..default()
     });
-    for (i, (cx, cy)) in game.cones.iter().enumerate() {
-        let p = world(*cx, *cy);
+    for (cs, clat) in &game.cones {
         commands.spawn((
+            ChildOf(root),
             Mesh3d(cone_mesh.clone()),
             MeshMaterial3d(cone_mat.clone()),
-            Transform::from_xyz(p.x, 0.45, p.z),
-            ConeVisual(i),
+            road.transform(*cs, -*clat, 0.45),
+            ConeVisual,
         ));
     }
 
-    // Finish gate.
+    // Finish gate across the road at finish_s.
     let gate_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.1, 1.0, 0.5),
         emissive: LinearRgba::rgb(0.0, 4_000.0, 1_800.0),
         ..default()
     });
     commands.spawn((
+        ChildOf(root),
         Mesh3d(meshes.add(Cuboid::new(
             0.4,
             0.4,
             game.stage.road_half_width_m() * 2.0 + 1.0,
         ))),
         MeshMaterial3d(gate_mat),
-        Transform::from_xyz(game.stage.finish_s(), 5.5, 0.0),
+        road.transform(game.stage.finish_s(), 0.0, 5.5),
     ));
 
-    // Car.
+    // Vehicle body: sedan GLB, procedural bodies for the rest.
+    let kind = game.stage.vehicle;
     commands
-        .spawn((CarRoot, Transform::default(), Visibility::default()))
+        .spawn((ChildOf(root), CarRoot, Transform::default(), Visibility::default()))
         .with_children(|parent| {
             parent
                 .spawn((CarTilt, Transform::default(), Visibility::default()))
                 .with_children(|tilt| {
-                    tilt.spawn((
-                        WorldAssetRoot(assets.load(GltfAssetLabel::Scene(0).from_asset("models/car_concept.glb"))),
-                        Transform::from_rotation(Quat::from_rotation_y(CAR_MODEL_YAW)),
-                        CarBody,
-                    ));
+                    if kind == stage::VehicleKind::SedanRwd {
+                        tilt.spawn((
+                            WorldAssetRoot(assets.load(
+                                GltfAssetLabel::Scene(0).from_asset("models/car_concept.glb"),
+                            )),
+                            Transform::from_rotation(Quat::from_rotation_y(CAR_MODEL_YAW)),
+                            CarBody,
+                        ));
+                    } else {
+                        vehicle_visual::spawn_vehicle_body(tilt, meshes, materials, kind);
+                    }
                 });
         });
 
-    spawn_cabin(commands, meshes, materials);
+    vehicle_visual::spawn_cabin(commands, root, meshes, materials, kind);
+    if kind == stage::VehicleKind::Trailer {
+        vehicle_visual::spawn_trailer(commands, root, meshes, materials);
+    }
 
     // Sun aligned with the HDRI sun; direction/intensity/colour are
     // the stage's weather data. Mobile gets a single 1024 cascade
@@ -700,6 +817,7 @@ fn spawn_car_and_lights(
     let weather = &game.stage.weather;
     let sun_dir = Vec3::from_array(weather.sun_direction).normalize();
     commands.spawn((
+        ChildOf(root),
         DirectionalLight {
             illuminance: weather.sun_illuminance,
             shadow_maps_enabled: true,
@@ -778,14 +896,21 @@ fn upgrade_camera(commands: &mut Commands, assets: &AssetServer, camera: Entity,
 /// interior roughness. StandardMaterial does not retain GLB material names,
 /// so materials are matched by their distinctive base colours / emissives.
 fn style_car_materials(
-    mut done: Local<bool>,
+    mut done_generation: Local<Option<u64>>,
+    game: Res<Game>,
     mut flow: ResMut<Flow>,
     roots: Query<Entity, With<CarBody>>,
     children: Query<&Children>,
     mesh_materials: Query<&MeshMaterial3d<StandardMaterial>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    if *done {
+    if *done_generation == Some(flow.scene_generation) {
+        return;
+    }
+    if game.stage.vehicle != stage::VehicleKind::SedanRwd {
+        // Procedural bodies need no GLB material restyle.
+        *done_generation = Some(flow.scene_generation);
+        flow.car_loaded = true;
         return;
     }
     let mut handles: Vec<Handle<StandardMaterial>> = Vec::new();
@@ -867,7 +992,7 @@ fn style_car_materials(
             material.perceptual_roughness = 0.45;
         }
     }
-    *done = true;
+    *done_generation = Some(flow.scene_generation);
     flow.car_loaded = true;
 }
 
@@ -923,32 +1048,60 @@ fn input_and_physics(
     }
 
     // Per-wheel surface from the stage's mu map (split-mu strips
-    // included): physics x is course s, physics y is lateral.
+    // included) plus grade/banking/curvature profile: physics x is
+    // course s, physics y is lateral, heading is relative to the
+    // centreline tangent.
     {
-        // Destructure so the surface closure can borrow the stage
-        // definition while the vehicle steps mutably.
+        // Destructure so the closures can borrow the stage definition
+        // while the vehicle steps mutably.
         let Game { stage: stage_def, vehicle, .. } = &mut *game;
         let stage_def: &stage::StageDef = stage_def;
+        let course = stage_def.course.as_ref().expect("playable stage has a course");
         let surface_at = |s: f32, lateral: f32| stage_def.surface_at(s, lateral);
-        vehicle.step_hz(controls, &surface_at, dt, if MOBILE { MOBILE_PHYSICS_HZ } else { DESKTOP_PHYSICS_HZ });
+        let profile_at = |s: f32, _lateral: f32| course.profile_at(s);
+        vehicle.step_course(
+            controls,
+            &surface_at,
+            &profile_at,
+            dt,
+            if MOBILE { MOBILE_PHYSICS_HZ } else { DESKTOP_PHYSICS_HZ },
+        );
     }
+    game.wheel_spin += game.vehicle.vx / game.vehicle.spec.wheel_radius * dt;
     game.elapsed += dt;
     game.top_speed_kmh = game.top_speed_kmh.max(game.vehicle.speed_kmh());
     let slip = game.vehicle.body_slip_deg().abs();
     game.peak_slip_deg = game.peak_slip_deg.max(slip);
 
-    // Guardrails.
-    let half_w = 0.95;
+    // Guardrails in course (s, lateral) space, with the vehicle's
+    // real body half width; the trailer axle group is checked too.
+    let half_w = vehicle_visual::body_half_width(game.stage.vehicle);
     let limit = game.stage.road_half_width_m() - half_w;
-    if game.vehicle.y.abs() > limit {
-        let side = game.vehicle.y.signum();
+    let trailer_lat = match (&game.vehicle.spec.trailer, &game.vehicle.trailer) {
+        (Some(tspec), Some(tstate)) => {
+            let psi = game.vehicle.heading + tstate.angle;
+            Some(
+                game.vehicle.y + tspec.hitch_x * game.vehicle.heading.sin()
+                    - tspec.axle_from_hitch * psi.sin(),
+            )
+        }
+        _ => None,
+    };
+    let rail_lat = [Some(game.vehicle.y), trailer_lat]
+        .into_iter()
+        .flatten()
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .unwrap_or(0.0);
+    if rail_lat.abs() > limit {
+        let side = rail_lat.signum();
         let hard = game.vehicle.vy.abs() > 4.5 || game.vehicle.speed() > 38.0 && game.vehicle.heading.sin().abs() > 0.35;
         if hard {
             game.outcome = Outcome::Crashed;
             flow.screen = Screen::Finished;
             return;
         }
-        game.vehicle.y = side * limit;
+        // Push the combination back inside by the overshoot.
+        game.vehicle.y -= side * (rail_lat.abs() - limit);
         game.vehicle.vy *= -0.2;
         game.vehicle.vx *= 0.93;
         game.vehicle.yaw_rate *= 0.5;
@@ -959,7 +1112,8 @@ fn input_and_physics(
     let (vx, vy) = (game.vehicle.x, game.vehicle.y);
     for i in 0..game.cones.len() {
         let (cx, cy) = game.cones[i];
-        if !game.hit_cones[i] && (cx - vx).hypot(cy - vy) < 1.5 {
+        let cone_radius = if matches!(game.stage.vehicle, stage::VehicleKind::Bus | stage::VehicleKind::Trailer) { 2.3 } else { 1.5 };
+        if !game.hit_cones[i] && (cx - vx).hypot(cy - vy) < cone_radius {
             game.hit_cones[i] = true;
             game.outcome = Outcome::Crashed;
             flow.screen = Screen::Finished;
@@ -978,27 +1132,53 @@ fn input_and_physics(
 
 fn sync_car(
     game: Res<Game>,
-    mut roots: Query<&mut Transform, (With<CarRoot>, Without<CarTilt>)>,
-    mut tilts: Query<&mut Transform, (With<CarTilt>, Without<CarRoot>)>,
-    mut cabins: Query<&mut Transform, (With<CabinRoot>, Without<CarRoot>, Without<CarTilt>)>,
+    scene: Res<SceneState>,
+    mut roots: Query<&mut Transform, (With<CarRoot>, Without<CarTilt>, Without<CabinRoot>, Without<TrailerRoot>)>,
+    mut tilts: Query<&mut Transform, (With<CarTilt>, Without<CarRoot>, Without<CabinRoot>, Without<TrailerRoot>)>,
+    mut cabins: Query<&mut Transform, (With<CabinRoot>, Without<CarRoot>, Without<CarTilt>, Without<TrailerRoot>)>,
+    mut trailers: Query<&mut Transform, (With<TrailerRoot>, Without<CarRoot>, Without<CarTilt>, Without<CabinRoot>)>,
+    mut wheels: Query<(&VisualWheel, &mut Transform), (Without<CarRoot>, Without<CarTilt>, Without<CabinRoot>, Without<TrailerRoot>)>,
 ) {
     let v = &game.vehicle;
+    let (pos, yaw, pitch, banking_deg) = road_pose(&scene, v.x, v.y, v.heading);
+    let rotation = yaw_pitch_quat(yaw, pitch);
     for mut t in &mut roots {
-        t.translation = world(v.x, v.y) + Vec3::Y * 0.02;
-        t.rotation = Quat::from_rotation_y(v.heading);
+        t.translation = pos;
+        t.rotation = rotation;
     }
-    let tilt = Quat::from_rotation_x(v.roll) * Quat::from_rotation_z(-v.pitch);
+    // Suspension pitch/roll plus road camber (banked left = body top
+    // tilts left = negative roll about the forward axis).
+    let tilt = Quat::from_rotation_x(v.roll - banking_deg.to_radians())
+        * Quat::from_rotation_z(-v.pitch);
     for mut t in &mut tilts {
         t.rotation = tilt;
     }
     for mut t in &mut cabins {
-        t.translation = world(v.x, v.y) + Vec3::Y * 0.02;
-        t.rotation = Quat::from_rotation_y(v.heading) * tilt;
+        t.translation = pos;
+        t.rotation = rotation * tilt;
+    }
+    // Semi-trailer posed from the hitch point + articulation angle.
+    if let (Some(tspec), Some(tstate)) = (&v.spec.trailer, &v.trailer) {
+        let hitch_s = v.x + tspec.hitch_x * v.heading.cos();
+        let hitch_lat = v.y + tspec.hitch_x * v.heading.sin();
+        let (tpos, tyaw, tpitch, _) =
+            road_pose(&scene, hitch_s, hitch_lat, v.heading + tstate.angle);
+        for mut t in &mut trailers {
+            t.translation = tpos;
+            t.rotation = yaw_pitch_quat(tyaw, tpitch);
+        }
+    }
+    // Procedural wheels steer and spin.
+    for (wheel, mut t) in &mut wheels {
+        let steer = if wheel.front { v.steer_angle } else { 0.0 };
+        t.translation = wheel.base;
+        t.rotation = Quat::from_rotation_y(steer) * Quat::from_rotation_z(-game.wheel_spin);
     }
 }
 
 fn chase_camera(
     game: Res<Game>,
+    scene: Res<SceneState>,
     mut cams: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
     time: Res<Time>,
 ) {
@@ -1010,17 +1190,24 @@ fn chase_camera(
         perspective.fov = if game.chase_cam { 45.0_f32.to_radians() } else { 58.0_f32.to_radians() };
         perspective.far = if MOBILE { 1600.0 } else { 4000.0 };
     }
-    let car = world(v.x, v.y);
-    let fwd = Vec3::new(v.heading.cos(), 0.0, -v.heading.sin());
+    let (car, yaw, pitch, _) = road_pose(&scene, v.x, v.y, v.heading);
+    let fwd = Vec3::new(
+        yaw.cos() * pitch.cos(),
+        pitch.sin(),
+        -yaw.sin() * pitch.cos(),
+    );
+    let right = Vec3::new(yaw.sin(), 0.0, yaw.cos());
     let (pos, look) = if game.chase_cam {
+        let (dist, height, ahead) = vehicle_visual::chase_params(game.stage.vehicle);
         // Camera follows the travel direction smoothly so slides remain readable.
-        (car - fwd * 9.0 + Vec3::Y * 3.4, car + fwd * 6.0 + Vec3::Y * 0.8)
+        (car - fwd * dist + Vec3::Y * height, car + fwd * ahead + Vec3::Y * 1.0)
     } else {
-        // Driver eye point, just behind the GLB steering wheel (wheel centre
-        // is ~0.93 m ahead of the car centre; dashboard top is ~0.85 m high).
-        // Pitching gently down frames the instruments, wheel and dashboard
-        // along the bottom while keeping the road and horizon clear above.
-        (car + fwd * 0.18 + Vec3::Y * 1.04, car + fwd * 14.0 - Vec3::Y * 0.55)
+        // Driver eye point per vehicle; pitching gently down frames
+        // the instruments, wheel and dashboard along the bottom
+        // while keeping the road and horizon clear above.
+        let eye = vehicle_visual::eye_point(game.stage.vehicle);
+        let eye_world = car + fwd * eye.x + Vec3::Y * eye.y + right * eye.z;
+        (eye_world, eye_world + fwd * 14.0 - Vec3::Y * 0.55)
     };
     if game.chase_cam {
         let k = (time.delta_secs() * 8.0).min(1.0);
@@ -1050,22 +1237,44 @@ fn is_cockpit_part(name: &str) -> bool {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_car_visibility(
     game: Res<Game>,
+    flow: Res<Flow>,
     roots: Query<Entity, With<CarBody>>,
     children: Query<&Children>,
     names: Query<&Name>,
-    mut visibilities: Query<&mut Visibility, Without<CabinRoot>>,
-    mut cabins: Query<&mut Visibility, (With<CabinRoot>, Without<CarBody>)>,
-    mut cache: Local<Option<(bool, Vec<(Entity, bool, bool)>)>>,
+    mut visibilities: Query<&mut Visibility, (Without<CabinRoot>, Without<ExteriorOnly>)>,
+    mut cabins: Query<&mut Visibility, (With<CabinRoot>, Without<ExteriorOnly>)>,
+    mut exteriors: Query<&mut Visibility, (With<ExteriorOnly>, Without<CabinRoot>)>,
+    mut cache: Local<Option<(u64, bool, Vec<(Entity, bool, bool)>)>>,
 ) {
-    // The GLB node tree is static once loaded; walking it (and cloning
-    // every node name) every frame was pure CPU waste. Cache the
-    // (entity, is_root, is_cockpit) list and only re-apply visibility
-    // when the camera mode flips.
+    // Re-apply on camera-mode flips and scene rebuilds (new entities).
+    let applied = cache.as_ref().map(|(generation, chase, _)| (*generation, *chase));
+    if applied == Some((flow.scene_generation, game.chase_cam))
+        && cache.as_ref().is_some_and(|(_, _, parts)| !parts.is_empty())
+    {
+        return;
+    }
+    // Procedural cabin only in first person; procedural glasshouse /
+    // roof / pillars only in chase view.
+    for mut visibility in &mut cabins {
+        let wanted = if game.chase_cam { Visibility::Hidden } else { Visibility::Visible };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+    }
+    for mut visibility in &mut exteriors {
+        let wanted = if game.chase_cam { Visibility::Visible } else { Visibility::Hidden };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+    }
+    // Sedan GLB whitelist. The node tree is static once loaded;
+    // cache the (entity, is_root, is_cockpit) list per scene.
     let needs_build = match &*cache {
         None => true,
-        Some((_, parts)) => parts.len() < 20,
+        Some((generation, _, parts)) => *generation != flow.scene_generation || parts.len() < 20,
     };
     if needs_build {
         let mut stack: Vec<(Entity, bool)> = roots.iter().map(|entity| (entity, true)).collect();
@@ -1081,23 +1290,16 @@ fn sync_car_visibility(
             }
         }
         if parts.len() < 20 {
-            return; // GLB scene not loaded yet.
+            // GLB not loaded yet (or procedural vehicle): keep the
+            // cache empty so this retries, but the cabin/exterior
+            // toggles above already applied.
+            *cache = Some((flow.scene_generation, game.chase_cam, Vec::new()));
+            return;
         }
-        *cache = Some((!game.chase_cam, parts));
+        *cache = Some((flow.scene_generation, game.chase_cam, parts));
     }
-    let Some((applied_chase, parts)) = &mut *cache else { return };
-    if *applied_chase == game.chase_cam {
-        return;
-    }
+    let Some((_, applied_chase, parts)) = &mut *cache else { return };
     *applied_chase = game.chase_cam;
-    // Procedural cabin only in first person; chase cam uses GLB bodywork.
-    for mut visibility in &mut cabins {
-        *visibility = if game.chase_cam {
-            Visibility::Hidden
-        } else {
-            Visibility::Visible
-        };
-    }
     for (entity, is_root, cockpit) in parts.iter() {
         if let Ok(mut visibility) = visibilities.get_mut(*entity) {
             let wanted = if game.chase_cam || *is_root || *cockpit {
@@ -1141,20 +1343,35 @@ fn update_hud(
             HudPart::Speed => format!("{:.0}", v.speed_kmh()),
             HudPart::Gear => gear.clone(),
             HudPart::Rpm => format!("{:.0}", v.rpm),
-            HudPart::Info => format!(
-                "{} | {} mu {:.2} | SLIP {:+.1} | GRIP {:02.0} {:02.0} {:02.0} {:02.0} | {:.0} m | {:.1} s | RAIL {}",
-                v.spec.name,
-                zone.name,
-                zone.mu,
-                v.body_slip_deg(),
-                w[FL].usage * 100.0,
-                w[FR].usage * 100.0,
-                w[RL].usage * 100.0,
-                w[RR].usage * 100.0,
-                (game.stage.finish_s() - v.x).max(0.0),
-                game.elapsed,
-                game.rail_touches,
-            ),
+            HudPart::Info => {
+                let profile = game
+                    .stage
+                    .course
+                    .as_ref()
+                    .map(|course| course.profile_at(v.x))
+                    .unwrap_or(CourseProfile::FLAT);
+                let trailer = match &v.trailer {
+                    Some(t) => format!(" | TRAILER {:+.0}deg", t.angle_deg()),
+                    None => String::new(),
+                };
+                format!(
+                    "{} | {} mu {:.2} | GRADE {:+.0}% BANK {:+.0} | SLIP {:+.1} | GRIP {:02.0} {:02.0} {:02.0} {:02.0} | {:.0} m | {:.1} s | RAIL {}{}",
+                    v.spec.name,
+                    zone.name,
+                    zone.mu,
+                    profile.grade_percent,
+                    profile.banking_deg,
+                    v.body_slip_deg(),
+                    w[FL].usage * 100.0,
+                    w[FR].usage * 100.0,
+                    w[RL].usage * 100.0,
+                    w[RR].usage * 100.0,
+                    (game.stage.finish_s() - v.x).max(0.0),
+                    game.elapsed,
+                    game.rail_touches,
+                    trailer,
+                )
+            }
             HudPart::Help => continue,
         };
         if **text != new {
@@ -2620,15 +2837,42 @@ fn menu_input(
 ) {
     match flow.screen {
         Screen::StageSelect => {
+            // Number keys pick a stage directly (desktop/web).
+            for (key, stage) in [
+                (KeyCode::Digit1, 0),
+                (KeyCode::Digit2, 1),
+                (KeyCode::Digit3, 2),
+                (KeyCode::Digit4, 3),
+            ] {
+                if keys.just_pressed(key) && stage < stage::catalog().len() {
+                    start_stage(&mut game, &mut flow, &mut touch, stage);
+                }
+            }
             if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
                 let stage = flow.stage;
                 start_stage(&mut game, &mut flow, &mut touch, stage);
             }
         }
         Screen::Countdown => {
+            if keys.just_pressed(KeyCode::KeyC) {
+                game.chase_cam = !game.chase_cam;
+            }
             flow.countdown -= time.delta_secs();
             if flow.countdown <= 0.0 {
                 flow.screen = Screen::Playing;
+            }
+        }
+        Screen::Paused => {
+            // Number keys switch stage from pause (desktop/web).
+            for (key, stage) in [
+                (KeyCode::Digit1, 0),
+                (KeyCode::Digit2, 1),
+                (KeyCode::Digit3, 2),
+                (KeyCode::Digit4, 3),
+            ] {
+                if keys.just_pressed(key) && stage < stage::catalog().len() {
+                    start_stage(&mut game, &mut flow, &mut touch, stage);
+                }
             }
         }
         Screen::Finished => {
@@ -2750,15 +2994,29 @@ fn sync_menu_ui(
 /// travel is unchanged, just re-centred.
 fn sync_steering_wheel(
     touch: Res<TouchState>,
+    flow: Res<Flow>,
     names: Query<(Entity, &Name)>,
-    mut transforms: Query<&mut Transform>,
-    mut cache: Local<Option<(f32, Vec<(Entity, Quat)>)>>,
+    mut transforms: ParamSet<(
+        Query<&mut Transform, Without<CockpitWheel>>,
+        Query<&mut Transform, With<CockpitWheel>>,
+    )>,
+    mut cache: Local<Option<(u64, f32, Vec<(Entity, Quat)>)>>,
 ) {
+    // Procedural cockpit wheel: spin about its column axis (local X
+    // after the tilt) by the touch-wheel angle. Positive angle =
+    // clockwise from the driver's seat = top of rim moves right.
+    {
+        let angle = touch.wheel_angle_deg.to_radians();
+        for mut t in &mut transforms.p1() {
+            t.rotation = Quat::from_rotation_z(0.32) * Quat::from_rotation_x(angle);
+        }
+    }
+    let mut transforms = transforms.p0();
     // Cache the wheel entities and their base rotations once the GLB has
     // loaded; scanning every named node every frame was wasted CPU.
     let needs_build = match &*cache {
         None => true,
-        Some((_, parts)) => parts.is_empty(),
+        Some((generation, _, parts)) => *generation != flow.scene_generation || parts.is_empty(),
     };
     if needs_build {
         let mut parts = Vec::new();
@@ -2773,9 +3031,9 @@ fn sync_steering_wheel(
         if parts.is_empty() {
             return; // GLB scene not loaded yet.
         }
-        *cache = Some((f32::NAN, parts));
+        *cache = Some((flow.scene_generation, f32::NAN, parts));
     }
-    let Some((applied_angle, parts)) = &mut *cache else { return };
+    let Some((_, applied_angle, parts)) = &mut *cache else { return };
     let angle_deg = touch.wheel_angle_deg;
     if (*applied_angle - angle_deg).abs() < 0.01 {
         return;

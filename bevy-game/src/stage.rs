@@ -16,19 +16,20 @@
 //! axis points to the driver's right, so `environment.rs` flips the
 //! sign when it turns surface segments into ribbons.
 //!
-//! Deliberately declared but not yet simulated (next slices):
-//! - course curves, `grade_percent` (slope) and `banking_deg` are
-//!   parsed, validated and generated into the centerline/profile, but
-//!   the planar physics still drives in straight-course coordinates;
-//! - `stop_in_zone` objectives parse and validate, but only
-//!   `reach_finish` is evaluated.
-//! [`StageDef::is_playable`] therefore stays false for a stage that
-//! uses any of those, so such a stage shows as "준비 중" instead of
-//! silently playing with wrong physics. Split-mu surface segments
+//! Course curves, `grade_percent` (slope) and `banking_deg` are
+//! simulated: the physics drives in centreline (Frenet) coordinates
+//! (`x` = arc length `s`, `y` = lateral, heading relative to the
+//! tangent) with grade/banking gravity from
+//! [`CourseDef::profile_at`]. All four vehicles (sedan, SUV, bus,
+//! trailer truck with articulation physics) are playable.
+//! Deliberately declared but not yet simulated (next slice):
+//! `stop_in_zone` objectives parse and validate, but only
+//! `reach_finish` is evaluated, so [`StageDef::is_playable`] stays
+//! false for a stage that uses one. Split-mu surface segments
 //! (a lateral strip with different mu) already work end to end,
 //! because the physics queries the surface per wheel contact patch.
 
-use crate::physics::{Surface, VehicleSpec};
+use crate::physics::{CourseProfile, Surface, VehicleSpec};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::OnceLock;
@@ -46,7 +47,7 @@ use std::sync::OnceLock;
 /// course/surface/objective block until their content is designed;
 /// an unlocked stage must define all of it (validated at parse time).
 pub const STAGE_DATA: &str = r#"
-# Stage 1 -- the only playable stage. Every value below reproduces
+# Stage 1 -- the original sedan stage. Every value below reproduces
 # the pre-refactor hardcoded stage exactly: 1400 m straight, wet ->
 # black ice -> packed snow -> dry with a second black-ice patch at
 # 1100-1200 m, rolling start at 18 m/s, 3 stars for a clean run
@@ -84,17 +85,42 @@ cone 1000 0
 cone 1250 -2
 end
 
-# Locked placeholders: identity/card data only. Their course,
-# surface, weather and objective data land with the vehicle/lineup
-# slices; until then they render as "준비 중" exactly as before.
+# Slice 2 placeholder courses: each vehicle gets a real, drivable
+# course exercising its physics (SUV downhill curve/banking, bus
+# low-speed pendulum curves on snow, trailer graded curves). The
+# final 8-stage lineup replaces these definitions in the next slice;
+# titles/subtitles/cards are already the shipping ones.
 stage daegwallyeong_downhill
 title 대관령 내리막
 subtitle 빙판 내리막 제동
 vehicle suv_awd
 vehicle_label SUV
 card_art stage-suv
-unlocked false
+unlocked true
 steering_lock_deg 576
+start_s 0
+start_lateral 0
+start_heading_deg 0
+start_speed_mps 16
+half_width_m 6.5
+approach_m 140
+runout_m 180
+weather time=dusk precipitation=snow precipitation_rate=0.35 fog_density=0.0016 fog_color=0.30,0.30,0.42 clear_color=0.62,0.58,0.68 sun_illuminance=9000 sun_color=1,0.82,0.66 sun_dir=-0.55,0.38,0.45 ambient_color=0.72,0.74,0.88 ambient_brightness=520 skybox_brightness=1800 env_intensity=1200 exposure_ev100=11.4 headlights=true
+objective kind=reach_finish finish_s=1475 star3_time_s=95 star3_max_rail=0 star2_max_rail=2
+course straight length=450 grade_percent=-6 banking_deg=0
+course curve radius=180 angle_deg=35 direction=right grade_percent=-5 banking_deg=-4
+course straight length=380 grade_percent=-3 banking_deg=0
+course curve radius=220 angle_deg=30 direction=left grade_percent=-2 banking_deg=4
+course straight length=420 grade_percent=1 banking_deg=0
+surface packed_snow 0 450
+surface black_ice 450 940
+surface packed_snow 450 940 lat_min=0
+surface wet_asphalt 940 1200
+surface packed_snow 1200 1476
+cone 260 2.5
+cone 700 -3
+cone 1080 2
+cone 1330 -2.5
 end
 
 stage heavy_snow_city
@@ -103,8 +129,28 @@ subtitle 버스 펜듈럼 잡기
 vehicle bus
 vehicle_label 버스
 card_art stage-bus
-unlocked false
+unlocked true
 steering_lock_deg 1080
+start_s 0
+start_lateral 0
+start_heading_deg 0
+start_speed_mps 11
+half_width_m 7
+approach_m 160
+runout_m 180
+weather time=day precipitation=blizzard precipitation_rate=0.8 fog_density=0.004 fog_color=0.62,0.68,0.78 clear_color=0.78,0.83,0.90 sun_illuminance=11000 sun_color=0.95,0.97,1 sun_dir=0.35,0.62,0.30 ambient_color=0.82,0.86,0.95 ambient_brightness=800 skybox_brightness=2200 env_intensity=1300 exposure_ev100=11.6 headlights=true
+objective kind=reach_finish finish_s=1164 star3_time_s=120 star3_max_rail=0 star2_max_rail=2
+course straight length=320 grade_percent=1 banking_deg=0
+course curve radius=120 angle_deg=40 direction=left grade_percent=0 banking_deg=2
+course straight length=300 grade_percent=-1 banking_deg=0
+course curve radius=140 angle_deg=35 direction=right grade_percent=0 banking_deg=-2
+course straight length=375 grade_percent=0 banking_deg=0
+surface deep_snow 0 320
+surface packed_snow 320 789
+surface slush 789 1165
+cone 200 -3
+cone 560 3
+cone 950 -3
 end
 
 stage hangyeryeong_final
@@ -113,15 +159,34 @@ subtitle 트레일러 잭나이프 주의
 vehicle trailer
 vehicle_label 트레일러
 card_art stage-trailer
-unlocked false
+unlocked true
 steering_lock_deg 900
+start_s 0
+start_lateral 0
+start_heading_deg 0
+start_speed_mps 14
+half_width_m 7
+approach_m 180
+runout_m 220
+weather time=dawn precipitation=snow precipitation_rate=0.25 fog_density=0.0022 fog_color=0.42,0.40,0.50 clear_color=0.70,0.66,0.72 sun_illuminance=7000 sun_color=1,0.78,0.60 sun_dir=0.62,0.30,-0.40 ambient_color=0.74,0.76,0.90 ambient_brightness=480 skybox_brightness=1500 env_intensity=1100 exposure_ev100=11.2 headlights=true
+objective kind=reach_finish finish_s=1728 star3_time_s=140 star3_max_rail=0 star2_max_rail=2
+course straight length=520 grade_percent=-4 banking_deg=0
+course curve radius=200 angle_deg=32 direction=left grade_percent=-6 banking_deg=5
+course straight length=460 grade_percent=-7 banking_deg=0
+course curve radius=170 angle_deg=38 direction=right grade_percent=-5 banking_deg=-5
+course straight length=524 grade_percent=-2 banking_deg=0
+surface packed_snow 0 520
+surface black_ice 520 1092
+surface packed_snow 1092 1729
+surface wet_asphalt 1092 1729 lat_max=-1.5
+cone 340 3
+cone 860 -3.5
+cone 1400 3
 end
 "#;
 
-/// Vehicle a stage is driven with. The sedan, SUV and delivery van
-/// have physics specs today; bus/trailer specs arrive with the
-/// vehicle slice, and a stage naming them stays unplayable until
-/// then.
+/// Vehicle a stage is driven with. Every kind has a physics spec:
+/// sedan, SUV, delivery van, bus, and the tractor + semi-trailer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VehicleKind {
     SedanRwd,
@@ -143,13 +208,14 @@ impl VehicleKind {
         }
     }
 
-    /// Physics spec for this vehicle, if one exists yet.
+    /// Physics spec for this vehicle.
     pub fn spec(self) -> Option<VehicleSpec> {
         match self {
             Self::SedanRwd => Some(VehicleSpec::sports_rwd()),
             Self::SuvAwd => Some(VehicleSpec::suv_awd()),
             Self::VanFwd => Some(VehicleSpec::delivery_fwd()),
-            Self::Bus | Self::Trailer => None,
+            Self::Bus => Some(VehicleSpec::bus()),
+            Self::Trailer => Some(VehicleSpec::trailer_truck()),
         }
     }
 }
@@ -309,12 +375,26 @@ impl CourseSegment {
         }
     }
 
-    /// True when the current planar physics can drive this segment
-    /// as-is (straight, flat, unbanked).
-    fn physics_supported(&self) -> bool {
-        matches!(self.shape, CourseShape::Straight { .. })
-            && self.grade_percent == 0.0
-            && self.banking_deg == 0.0
+    /// Signed centreline curvature (1/m, positive = turns left).
+    pub fn curvature(&self) -> f32 {
+        match self.shape {
+            CourseShape::Straight { .. } => 0.0,
+            CourseShape::Curve { radius_m, direction, .. } => {
+                let sign = match direction {
+                    TurnDirection::Left => 1.0,
+                    TurnDirection::Right => -1.0,
+                };
+                sign / radius_m
+            }
+        }
+    }
+
+    fn profile(&self) -> CourseProfile {
+        CourseProfile {
+            grade_percent: self.grade_percent,
+            banking_deg: self.banking_deg,
+            curvature: self.curvature(),
+        }
     }
 }
 
@@ -325,15 +405,6 @@ pub struct CoursePoint {
     pub x: f32,
     pub y: f32,
     pub z: f32,
-}
-
-/// Slope/banking at a course position. Read by the physics in the
-/// next slice; exercised by tests until then.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CourseProfile {
-    pub grade_percent: f32,
-    pub banking_deg: f32,
 }
 
 /// The driving course: centerline legs plus the dressed approach
@@ -356,29 +427,50 @@ impl CourseDef {
         -self.approach_m
     }
 
-    pub fn physics_supported(&self) -> bool {
-        self.segments.iter().all(CourseSegment::physics_supported)
-    }
-
-    #[allow(dead_code)] // physics slice; covered by tests
+    /// Slope/banking/curvature at arc length `s`, for the physics.
+    /// The approach (s < 0) is flat and straight; the runout keeps the
+    /// last leg's grade but straightens and un-banks, matching the
+    /// generated centreline. Transitions ease over +/-12 m around each
+    /// leg boundary (a real road does not step its grade or camber),
+    /// so gravity and curvature never jump in one substep.
     pub fn profile_at(&self, s: f32) -> CourseProfile {
-        let mut remaining = s.max(0.0);
+        // (start_s, profile) intervals in order.
+        let mut intervals: Vec<(f32, CourseProfile)> =
+            vec![(f32::NEG_INFINITY, CourseProfile::FLAT)];
+        let mut at = 0.0;
         for segment in &self.segments {
-            if remaining < segment.length_m() {
-                return CourseProfile {
-                    grade_percent: segment.grade_percent,
-                    banking_deg: segment.banking_deg,
-                };
+            intervals.push((at, segment.profile()));
+            at += segment.length_m();
+        }
+        let runout = CourseProfile {
+            grade_percent: self.segments.last().map_or(0.0, |seg| seg.grade_percent),
+            banking_deg: 0.0,
+            curvature: 0.0,
+        };
+        intervals.push((at, runout));
+
+        let blend = |a: CourseProfile, b: CourseProfile, t: f32| {
+            let t = t.clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t); // smoothstep
+            CourseProfile {
+                grade_percent: a.grade_percent + (b.grade_percent - a.grade_percent) * t,
+                banking_deg: a.banking_deg + (b.banking_deg - a.banking_deg) * t,
+                curvature: a.curvature + (b.curvature - a.curvature) * t,
             }
-            remaining -= segment.length_m();
+        };
+        const EASE_M: f32 = 12.0;
+        for pair in intervals.windows(2) {
+            let boundary = pair[1].0;
+            if (s - boundary).abs() < EASE_M && boundary.is_finite() {
+                return blend(pair[0].1, pair[1].1, (s - (boundary - EASE_M)) / (2.0 * EASE_M));
+            }
         }
-        match self.segments.last() {
-            Some(segment) => CourseProfile {
-                grade_percent: segment.grade_percent,
-                banking_deg: segment.banking_deg,
-            },
-            None => CourseProfile { grade_percent: 0.0, banking_deg: 0.0 },
-        }
+        intervals
+            .iter()
+            .rev()
+            .find(|(start, _)| s >= *start)
+            .map(|(_, profile)| *profile)
+            .unwrap_or(CourseProfile::FLAT)
     }
 
     /// Generate the centerline polyline (approach + course + runout)
@@ -631,7 +723,7 @@ impl StageDef {
     pub fn is_playable(&self) -> bool {
         self.unlocked
             && self.vehicle.spec().is_some()
-            && self.course.as_ref().is_some_and(CourseDef::physics_supported)
+            && self.course.is_some()
             && matches!(
                 self.objective.map(|o| o.kind),
                 Some(ObjectiveKind::ReachFinish)
@@ -1513,9 +1605,17 @@ mod tests {
         let locks: Vec<f32> =
             stages.iter().map(|s| s.steering_wheel_lock_deg).collect();
         assert_eq!(locks, [540.0, 576.0, 1080.0, 900.0]);
-        // Only stage 1 is playable; the rest stay "준비 중".
+        // Slice 2: every vehicle/course is playable.
         let playable: Vec<bool> = stages.iter().map(StageDef::is_playable).collect();
-        assert_eq!(playable, [true, false, false, false]);
+        assert_eq!(playable, [true, true, true, true]);
+        // Placeholder courses really use slope/banking/curves.
+        for stage in &stages[1..] {
+            let course = stage.course.as_ref().unwrap();
+            assert!(course.segments.iter().any(|seg| seg.grade_percent != 0.0
+                || seg.banking_deg != 0.0
+                || seg.curvature() != 0.0), "{}", stage.id);
+            assert!(stage.finish_s() <= course.length_m());
+        }
         assert_eq!(initial_stage().id, "black_ice_bridge");
     }
 
@@ -1701,8 +1801,16 @@ end
         assert!((last.x - 400.0).abs() < 0.5, "last {last:?}");
         assert!((last.z + 460.0).abs() < 0.5, "last {last:?}");
         assert!(last.y < -24.0 && last.y > -25.0, "last {last:?}");
-        // Declared but not yet simulated: not playable this slice.
+        // Curve/slope/banking are simulated now, but stop_in_zone is
+        // not evaluated yet, so this stage stays unplayable.
         assert!(!stage.is_playable());
+        // Curvature sign/magnitude follow the legs.
+        assert_eq!(course.profile_at(100.0).curvature, 0.0);
+        assert!((course.profile_at(350.0).curvature - 0.01).abs() < 1e-6);
+        // Approach is flat; transitions ease instead of stepping.
+        assert_eq!(course.profile_at(-100.0), CourseProfile::FLAT);
+        let eased = course.profile_at(300.0).grade_percent;
+        assert!(eased < -4.0 && eased > -6.0, "eased grade {eased}");
     }
 
     #[test]

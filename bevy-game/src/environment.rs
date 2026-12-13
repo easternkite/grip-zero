@@ -38,6 +38,9 @@ pub struct RoadFrame {
     pub tangent: Vec3,
     pub right: Vec3,
     pub yaw: f32,
+    /// Road camber at this point (degrees, positive = banked into a
+    /// left turn, left edge lower) -- matches the physics profile.
+    pub banking_deg: f32,
 }
 
 /// A road centerline as a polyline with arc-length parameterisation.
@@ -50,6 +53,8 @@ pub struct RoadCenterline {
     cumulative: Vec<f32>,
     start_s: f32,
     pub length: f32,
+    /// (s_start, banking_deg) per course leg, for the visual camber.
+    banking: Vec<(f32, f32)>,
 }
 
 impl RoadCenterline {
@@ -60,7 +65,44 @@ impl RoadCenterline {
             cumulative.push(cumulative.last().unwrap() + pair[0].distance(pair[1]));
         }
         let length = *cumulative.last().unwrap();
-        Self { points, cumulative, start_s, length }
+        Self { points, cumulative, start_s, length, banking: Vec::new() }
+    }
+
+    /// Attach the course legs' banking so ribbons/props sit on the
+    /// cambered surface the physics simulates.
+    pub fn set_banking(&mut self, legs: &[(f32, f32)]) {
+        self.banking = legs.to_vec();
+    }
+
+    /// Camber at `s`, eased over +/-12 m at leg boundaries like the
+    /// physics profile.
+    pub fn banking_at(&self, s: f32) -> f32 {
+        if self.banking.is_empty() {
+            return 0.0;
+        }
+        // Approach is unbanked; ease into the first leg at s = 0.
+        if s.abs() < 12.0 {
+            let t = ((s + 12.0) / 24.0).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            return self.banking[0].1 * t;
+        }
+        if s < 0.0 {
+            return 0.0;
+        }
+        for pair in self.banking.windows(2) {
+            let boundary = pair[1].0;
+            if (s - boundary).abs() < 12.0 {
+                let t = ((s - (boundary - 12.0)) / 24.0).clamp(0.0, 1.0);
+                let t = t * t * (3.0 - 2.0 * t);
+                return pair[0].1 + (pair[1].1 - pair[0].1) * t;
+            }
+        }
+        self.banking
+            .iter()
+            .rev()
+            .find(|(start, _)| s >= *start)
+            .map(|(_, deg)| *deg)
+            .unwrap_or(0.0)
     }
 
     pub fn start_s(&self) -> f32 {
@@ -97,13 +139,18 @@ impl RoadCenterline {
             tangent,
             right,
             yaw: (-tangent.z).atan2(tangent.x),
+            banking_deg: self.banking_at(s),
         }
     }
 
-    /// World position at (`s`, `lateral`, `height`).
+    /// World position at (`s`, `lateral`, `height`). `lateral` points
+    /// to the driver's right; banking lifts the right edge when the
+    /// road banks into a left turn. The camber height is clamped to
+    /// the road corridor so far props/mountains do not tilt with it.
     pub fn point(&self, s: f32, lateral: f32, height: f32) -> Vec3 {
         let f = self.frame(s);
-        f.position + f.right * lateral + Vec3::Y * height
+        let camber = lateral.clamp(-9.0, 9.0) * f.banking_deg.to_radians().tan();
+        f.position + f.right * lateral + Vec3::Y * (height + camber)
     }
 
     /// Transform at (`s`, `lateral`, `height`) facing along the road:
@@ -111,7 +158,7 @@ impl RoadCenterline {
     pub fn transform(&self, s: f32, lateral: f32, height: f32) -> Transform {
         let f = self.frame(s);
         Transform {
-            translation: f.position + f.right * lateral + Vec3::Y * height,
+            translation: self.point(s, lateral, height),
             rotation: Quat::from_rotation_y(f.yaw),
             scale: Vec3::ONE,
         }
@@ -427,7 +474,7 @@ fn vertical_ribbon(
 /// Snow-capped mountain ridge running beside the road. Cross-section goes
 /// foothill -> rock -> snowline -> peak -> far slope, with peak height and
 /// lateral position wandering along `s` so it reads as a range, not a wall.
-fn mountain_ridge(road: &RoadCenterline, side: f32, seed: u64, s0: f32, s1: f32) -> Mesh {
+fn mountain_ridge(road: &RoadCenterline, side: f32, seed: u64, s0: f32, s1: f32, lat_scale: f32) -> Mesh {
     let mut rng = Rng::new(seed);
     let mut b = MeshBuilder::default();
     let rock = srgb4(0.34, 0.40, 0.50);
@@ -457,7 +504,7 @@ fn mountain_ridge(road: &RoadCenterline, side: f32, seed: u64, s0: f32, s1: f32)
         let lat_wander = 26.0 * (s * 0.003 + p2).sin();
         let mut row = Vec::with_capacity(profile.len());
         for (lat, frac, color) in profile {
-            let p = road.point(s, side * (lat + lat_wander), (peak * frac).max(-2.0));
+            let p = road.point(s, side * (lat * lat_scale + lat_wander), (peak * frac).max(-2.0));
             row.push(b.vert(p, Vec3::Y, color, [0.0, 0.0]));
         }
         rows.push(row);
@@ -546,6 +593,7 @@ pub struct EnvironmentConfig {
 /// coordinates. Returns the centerline so gameplay code can share
 /// the same road definition.
 pub fn spawn_environment(
+    parent: Entity,
     commands: &mut Commands,
     assets: &AssetServer,
     meshes: &mut Assets<Mesh>,
@@ -562,7 +610,17 @@ pub fn spawn_environment(
         .iter()
         .map(|point| Vec3::new(point.x, point.y, point.z))
         .collect();
-    let road = RoadCenterline::from_points(points, course.start_s());
+    let mut road = RoadCenterline::from_points(points, course.start_s());
+    {
+        let mut at = 0.0;
+        let mut legs = Vec::new();
+        for segment in &course.segments {
+            legs.push((at, segment.banking_deg));
+            at += segment.length_m();
+        }
+        legs.push((at, 0.0)); // runout un-banks, like the physics
+        road.set_banking(&legs);
+    }
     let (s_min, s_max) = (road.start_s(), road.end_s());
     let half_w = course.half_width_m;
     let gap = |base: f32| base / config.density.clamp(0.25, 1.0);
@@ -591,7 +649,7 @@ pub fn spawn_environment(
             continue;
         }
         let mesh = flat_ribbon(&road, s0, s1, lat_a, lat_b, height, 6.0);
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(materials.add(pbr(
                 assets,
@@ -607,15 +665,27 @@ pub fn spawn_environment(
     for side in [-1.0_f32, 1.0] {
         let (a, b) = if side > 0.0 { (half_w, 46.0) } else { (-46.0, -half_w) };
         let mesh = flat_ribbon(&road, s_min, s_max, a, b, -0.03, 7.0);
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(snow_mat.clone()),
             Transform::default(),
             NotShadowCaster,
         ));
     }
-    let field = flat_ribbon(&road, s_min - 200.0, s_max + 200.0, -460.0, 460.0, -0.12, 9.0);
-    commands.spawn((
+    // On a curved course the wide snow field / far skyline / mountain
+    // ring would fold over the inside of the curve; pull them in to
+    // the tightest radius so dressing never crosses the road.
+    let min_radius = course
+        .segments
+        .iter()
+        .filter_map(|segment| match segment.shape {
+            crate::stage::CourseShape::Curve { radius_m, .. } => Some(radius_m),
+            crate::stage::CourseShape::Straight { .. } => None,
+        })
+        .fold(f32::INFINITY, f32::min);
+    let field_half = 460.0f32.min(min_radius * 0.9);
+    let field = flat_ribbon(&road, s_min - 200.0, s_max + 200.0, -field_half, field_half, -0.12, 9.0);
+    commands.spawn((ChildOf(parent),
         Mesh3d(meshes.add(field)),
         MeshMaterial3d(snow_mat.clone()),
         Transform::default(),
@@ -632,7 +702,7 @@ pub fn spawn_environment(
     for side in [-1.0_f32, 1.0] {
         let lat = side * (half_w - 0.45);
         let mesh = flat_ribbon(&road, s_min, s_max, lat - 0.09, lat + 0.09, 0.02, 6.0);
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(marking_mat.clone()),
             Transform::default(),
@@ -642,7 +712,7 @@ pub fn spawn_environment(
     let dash_mesh = meshes.add(Cuboid::new(4.5, 0.03, 0.18));
     let mut s = s_min + 6.0;
     while s < s_max {
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(dash_mesh.clone()),
             MeshMaterial3d(marking_mat.clone()),
             road.transform(s, 0.0, 0.02),
@@ -659,7 +729,7 @@ pub fn spawn_environment(
         let lat = side * (half_w - 0.16);
         // uv_tile 0.9 m: one red/white pair per 0.9 m along the road.
         let mesh = flat_ribbon(&road, s_min, s_max, lat - 0.15, lat + 0.15, 0.015, 0.9);
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(rumble_mat.clone()),
             Transform::default(),
@@ -688,7 +758,7 @@ pub fn spawn_environment(
         let lat = side * (half_w + 0.35);
         for (y0, y1, mat) in [(0.72, 1.02, &rail_mat), (0.34, 0.56, &rail_dark_mat)] {
             let mesh = vertical_ribbon(&road, s_min, s_max, lat, y0, y1);
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(mat.clone()),
                 Transform::default(),
@@ -705,7 +775,7 @@ pub fn spawn_environment(
     let mut s = s_min;
     while s < s_max {
         for side in [-1.0_f32, 1.0] {
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(post_mesh.clone()),
                 MeshMaterial3d(post_mat.clone()),
                 road.transform(s, side * (half_w + 0.5), 0.52),
@@ -723,7 +793,7 @@ pub fn spawn_environment(
     let mut s = s_min + 12.0;
     while s < s_max {
         for side in [-1.0_f32, 1.0] {
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(reflector_mesh.clone()),
                 MeshMaterial3d(reflector_mat.clone()),
                 road.transform(s, side * (half_w + 0.28), 0.87),
@@ -766,20 +836,20 @@ pub fn spawn_environment(
             // it reaches over the road there too.
             let extra_yaw = if side > 0.0 { 0.0 } else { std::f32::consts::PI };
             let lat = side * (half_w + 1.7);
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(lamp_mesh.clone()),
                 MeshMaterial3d(lamp_mat.clone()),
                 road.transform_with(ss, lat, 0.0, extra_yaw, Vec3::ONE),
             ));
             // Lens + glow at the head: 3.45 m in from the pole, 9.35 m up.
             let head_lat = lat - side * 3.45;
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(lens_mesh.clone()),
                 MeshMaterial3d(lens_mat.clone()),
                 road.transform_with(ss, head_lat, 9.34, extra_yaw, Vec3::ONE),
                 NotShadowCaster,
             ));
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(glow_mesh.clone()),
                 MeshMaterial3d(glow_mat.clone()),
                 road.transform_with(ss, head_lat, 9.3, extra_yaw, Vec3::splat(2.6)),
@@ -804,7 +874,7 @@ pub fn spawn_environment(
     });
     let spawn_pine = |commands: &mut Commands, rng: &mut Rng, s: f32, lat: f32, scale: f32| {
         let mesh = rng.pick(&pine_meshes).clone();
-        let mut pine = commands.spawn((
+        let mut pine = commands.spawn((ChildOf(parent),
             Mesh3d(mesh),
             MeshMaterial3d(pine_mat.clone()),
             road.transform_with(
@@ -858,7 +928,7 @@ pub fn spawn_environment(
             if rng.f32() < 0.75 {
                 let lat = side * rng.range(half_w + 1.6, half_w + 5.5);
                 let sc = rng.range(0.7, 1.9);
-                commands.spawn((
+                commands.spawn((ChildOf(parent),
                     Mesh3d(mound_mesh.clone()),
                     MeshMaterial3d(if rng.f32() < 0.4 { shrub_mat.clone() } else { mound_mat.clone() }),
                     road.transform_with(
@@ -921,7 +991,7 @@ pub fn spawn_environment(
             0
         };
         let yaw = rng.range(-0.025, 0.025);
-        let mut building = commands.spawn((
+        let mut building = commands.spawn((ChildOf(parent),
             Mesh3d(cube_mesh.clone()),
             MeshMaterial3d(facade[variant].clone()),
             road.transform_with(s, lat, height * 0.5 - 0.6, yaw, Vec3::new(along, height, depth)),
@@ -930,7 +1000,7 @@ pub fn spawn_environment(
             building.insert(NotShadowCaster);
         }
         // Snow roof slab + occasional rooftop plant box.
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(cube_mesh.clone()),
             MeshMaterial3d(roof_mat.clone()),
             road.transform_with(
@@ -943,7 +1013,7 @@ pub fn spawn_environment(
             NotShadowCaster,
         ));
         if rng.f32() < 0.45 {
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(cube_mesh.clone()),
                 MeshMaterial3d(roof_mat.clone()),
                 road.transform_with(
@@ -975,7 +1045,8 @@ pub fn spawn_environment(
         // Far skyline row: taller, read through haze.
         let mut s = s_min - 40.0 + rng.range(0.0, 30.0);
         while s < s_max + 120.0 {
-            let edge = rng.range(88.0, 150.0);
+            let far_scale = (min_radius / 220.0).clamp(0.45, 1.0);
+            let edge = rng.range(88.0, 150.0) * far_scale;
             let height = rng.range(36.0, 80.0);
             spawn_building(commands, &mut rng, s, side, edge, height, true);
             s += gap(rng.range(48.0, 78.0));
@@ -1014,12 +1085,12 @@ pub fn spawn_environment(
             return;
         }
         let face_yaw = -std::f32::consts::FRAC_PI_2;
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(Cuboid::new(0.08, h, w))),
             MeshMaterial3d(sign_back_mat.clone()),
             road.transform(s, lat, center_h),
         ));
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(Rectangle::new(w, h))),
             MeshMaterial3d(mat),
             // Slightly toward approaching traffic from the board centre.
@@ -1028,7 +1099,7 @@ pub fn spawn_environment(
         ));
         for offset in [-w * 0.32, w * 0.32] {
             let post_h = center_h - h * 0.5;
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(sign_post_mesh.clone()),
                 MeshMaterial3d(sign_back_mat.clone()),
                 road.transform_with(s, lat + offset, post_h * 0.5, 0.0, Vec3::new(1.0, post_h, 1.0)),
@@ -1070,23 +1141,23 @@ pub fn spawn_environment(
     });
     for s in [330.0, 880.0].into_iter().filter(|s| (s_min..=s_max).contains(s)) {
         for side in [-1.0_f32, 1.0] {
-            commands.spawn((
+            commands.spawn((ChildOf(parent),
                 Mesh3d(meshes.add(Cuboid::new(0.42, 7.6, 0.42))),
                 MeshMaterial3d(truss_mat.clone()),
                 road.transform(s, side * (half_w + 1.2), 3.8),
             ));
         }
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(Cuboid::new(0.35, 0.5, half_w * 2.0 + 2.8))),
             MeshMaterial3d(truss_mat.clone()),
             road.transform(s, 0.0, 7.45),
         ));
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(Cuboid::new(0.12, 2.3, 9.2))),
             MeshMaterial3d(sign_back_mat.clone()),
             road.transform(s, 0.0, 6.1),
         ));
-        commands.spawn((
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(Rectangle::new(9.2, 2.3))),
             MeshMaterial3d(gantry_mat.clone()),
             road.transform_with(s - 0.09, 0.0, 6.1, -std::f32::consts::FRAC_PI_2, Vec3::ONE),
@@ -1103,8 +1174,9 @@ pub fn spawn_environment(
         ..default()
     });
     for (side, seed) in [(-1.0_f32, 777u64), (1.0, 888)] {
-        let mesh = mountain_ridge(&road, side, seed, s_min - 260.0, s_max + 320.0);
-        commands.spawn((
+        let lat_scale = (min_radius / 320.0).clamp(0.32, 1.0);
+        let mesh = mountain_ridge(&road, side, seed, s_min - 260.0, s_max + 320.0, lat_scale);
+        commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(mountain_mat.clone()),
             Transform::default(),
@@ -1121,8 +1193,8 @@ pub fn spawn_environment(
         ],
         -700.0,
     );
-    let mesh = mountain_ridge(&cross, 1.0, 999, -700.0, 700.0);
-    commands.spawn((
+    let mesh = mountain_ridge(&cross, 1.0, 999, -700.0, 700.0, 1.0);
+    commands.spawn((ChildOf(parent),
         Mesh3d(meshes.add(mesh)),
         MeshMaterial3d(mountain_mat),
         Transform::default(),

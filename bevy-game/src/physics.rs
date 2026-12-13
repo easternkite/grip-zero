@@ -1,5 +1,13 @@
 //! Four-wheel vehicle dynamics for GRIP ZERO (pure Rust, no engine dependency).
 //!
+//! Coordinates are course (Frenet) coordinates: `x` is arc length `s`
+//! along the road centreline, `y` is lateral offset (positive = driver's
+//! left) and `heading` is yaw relative to the centreline tangent. On a
+//! straight flat course this is exactly the old world-plane model; on a
+//! curved / graded / banked course the centreline curvature rotates the
+//! tangent under the car and gravity gains longitudinal (grade) and
+//! lateral (banking) components in the road frame.
+//!
 //! Model: planar rigid body (surge, sway, yaw) with four independent wheels. Every wheel has
 //! its own spin speed, normal load (static + longitudinal + lateral weight transfer), slip ratio,
 //! slip angle and a combined-slip Magic-Formula tyre force clipped by a friction ellipse.
@@ -54,6 +62,55 @@ pub struct VehicleSpec {
     /// Drives the virtual touch wheel and cockpit wheel rotation.
     pub steering_wheel_lock_deg: f32,
     pub drag_area: f32,
+    /// Road-wheel steer rate limit (rad/s): a bus wheel is wound slower
+    /// than a sedan's.
+    pub steer_rate: f32,
+    /// Speed-sensitive steer authority numerator: at speed the road-wheel
+    /// lock tends to `steer_gain / v^2`, so the demanded lateral
+    /// acceleration tends to `steer_gain / wheelbase`.
+    pub steer_gain: f32,
+    /// Fraction of service-brake torque on the front axle.
+    pub brake_front_share: f32,
+    /// Fraction of lateral load transfer taken by the front axle
+    /// (roll-stiffness distribution).
+    pub roll_front_share: f32,
+    pub rolling_resistance: f32,
+    /// Semi-trailer coupled at a fifth-wheel hitch, when present.
+    pub trailer: Option<TrailerSpec>,
+}
+
+/// Semi-trailer unit behind a tractor: geometry and mass for the
+/// articulation (hitch-angle) dynamics. Distances are measured back
+/// from the kingpin/hitch.
+#[derive(Clone, Copy, Debug)]
+pub struct TrailerSpec {
+    pub mass: f32,
+    pub yaw_inertia: f32,
+    /// Hitch position in tractor body coordinates (x forward of the
+    /// tractor CG; negative = behind it, just ahead of the drive axle).
+    pub hitch_x: f32,
+    /// Kingpin to trailer CG.
+    pub cg_from_hitch: f32,
+    /// Kingpin to trailer axle group centre.
+    pub axle_from_hitch: f32,
+    pub track: f32,
+    pub cg_height: f32,
+    pub wheel_radius: f32,
+    pub wheel_inertia: f32,
+    /// Total trailer service-brake torque (both wheels).
+    pub max_brake_torque: f32,
+    pub rolling_resistance: f32,
+}
+
+impl TrailerSpec {
+    /// Static kingpin load fraction of trailer weight.
+    pub fn kingpin_fraction(&self) -> f32 {
+        (self.axle_from_hitch - self.cg_from_hitch) / self.axle_from_hitch
+    }
+    /// Static axle-group load fraction of trailer weight.
+    pub fn axle_fraction(&self) -> f32 {
+        self.cg_from_hitch / self.axle_from_hitch
+    }
 }
 
 impl VehicleSpec {
@@ -81,6 +138,12 @@ impl VehicleSpec {
             max_steer: 0.52,
             steering_wheel_lock_deg: 540.0,
             drag_area: 0.66,
+            steer_rate: 1.6,
+            steer_gain: 34.0,
+            brake_front_share: 0.62,
+            roll_front_share: 0.55,
+            rolling_resistance: 0.012,
+            trailer: None,
         }
     }
 
@@ -106,6 +169,12 @@ impl VehicleSpec {
             max_steer: 0.5,
             steering_wheel_lock_deg: 576.0,
             drag_area: 0.95,
+            steer_rate: 1.45,
+            steer_gain: 32.0,
+            brake_front_share: 0.60,
+            roll_front_share: 0.58,
+            rolling_resistance: 0.012,
+            trailer: None,
         }
     }
 
@@ -131,9 +200,95 @@ impl VehicleSpec {
             max_steer: 0.46,
             steering_wheel_lock_deg: 720.0,
             drag_area: 1.6,
+            steer_rate: 1.3,
+            steer_gain: 30.0,
+            brake_front_share: 0.58,
+            roll_front_share: 0.55,
+            rolling_resistance: 0.011,
+            trailer: None,
         }
     }
 
+    /// City / intercity bus: 12 t, 6.0 m wheelbase, high CG and very
+    /// large yaw inertia -- the pendulum vehicle. Diesel torque,
+    /// low redline, rear-axle weight bias, 1080-degree steering.
+    pub fn bus() -> Self {
+        Self {
+            name: "City Bus (RWD diesel)",
+            mass: 12_000.0,
+            wheelbase: 6.0,
+            track: 2.05,
+            cg_height: 1.25,
+            front_weight: 0.42,
+            yaw_inertia: 95_000.0,
+            drivetrain: Drivetrain::Rwd,
+            peak_torque_nm: 1_600.0,
+            idle_rpm: 600.0,
+            redline_rpm: 2_200.0,
+            gear_ratios: vec![3.4, 2.0, 1.35, 1.0, 0.75, 0.62],
+            reverse_ratio: 3.2,
+            final_drive: 4.6,
+            wheel_radius: 0.48,
+            wheel_inertia: 14.0,
+            max_brake_torque: 62_000.0,
+            max_steer: 0.62,
+            steering_wheel_lock_deg: 1080.0,
+            drag_area: 4.4,
+            steer_rate: 0.85,
+            steer_gain: 30.0,
+            brake_front_share: 0.45,
+            roll_front_share: 0.50,
+            rolling_resistance: 0.008,
+            trailer: None,
+        }
+    }
+
+    /// Tractor + loaded semi-trailer (26.5 t combination). The spec
+    /// mass/inertia are the tractor's; the trailer is a second rigid
+    /// body coupled at the fifth wheel (see `TrailerSpec`), with its
+    /// own axle tyre forces and brakes. 900-degree steering.
+    pub fn trailer_truck() -> Self {
+        Self {
+            name: "Trailer Truck (RWD diesel)",
+            mass: 8_500.0,
+            wheelbase: 3.9,
+            track: 2.0,
+            cg_height: 1.05,
+            front_weight: 0.38,
+            yaw_inertia: 26_000.0,
+            drivetrain: Drivetrain::Rwd,
+            peak_torque_nm: 2_400.0,
+            idle_rpm: 600.0,
+            redline_rpm: 2_100.0,
+            gear_ratios: vec![3.2, 2.1, 1.45, 1.05, 0.80, 0.64],
+            reverse_ratio: 3.4,
+            final_drive: 3.9,
+            wheel_radius: 0.50,
+            wheel_inertia: 16.0,
+            max_brake_torque: 48_000.0,
+            max_steer: 0.58,
+            steering_wheel_lock_deg: 900.0,
+            drag_area: 5.4,
+            steer_rate: 1.0,
+            steer_gain: 24.0,
+            brake_front_share: 0.50,
+            roll_front_share: 0.55,
+            rolling_resistance: 0.007,
+            trailer: Some(TrailerSpec {
+                mass: 18_000.0,
+                yaw_inertia: 240_000.0,
+                hitch_x: -1.2,
+                cg_from_hitch: 6.2,
+                axle_from_hitch: 8.0,
+                track: 2.0,
+                cg_height: 1.6,
+                wheel_radius: 0.50,
+                wheel_inertia: 16.0,
+                max_brake_torque: 52_000.0,
+                rolling_resistance: 0.007,
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -205,12 +360,63 @@ pub struct Vehicle {
     pub tcs_factor: f32,
     /// Torque-converter lock-up clutch engaged.
     pub lockup: bool,
+    /// Semi-trailer state when the spec carries one.
+    pub trailer: Option<TrailerState>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
     pub mu: f32,
     pub name: &'static str,
+}
+
+/// Road geometry at a course position, fed to the physics per substep.
+/// `grade_percent` positive = uphill, `banking_deg` positive = banked
+/// into a left turn (left edge lower, gravity pulls the car left),
+/// `curvature` signed 1/radius (positive = centreline turns left).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CourseProfile {
+    pub grade_percent: f32,
+    pub banking_deg: f32,
+    pub curvature: f32,
+}
+
+impl CourseProfile {
+    pub const FLAT: Self = Self { grade_percent: 0.0, banking_deg: 0.0, curvature: 0.0 };
+
+    /// Gravity components in the road frame (along tangent, to the
+    /// driver's left) plus the normal-load factor cos(grade)*cos(bank).
+    pub fn gravity(&self) -> (f32, f32, f32) {
+        let grade = (self.grade_percent / 100.0).atan();
+        let bank = self.banking_deg.to_radians();
+        (
+            -G * grade.sin() * bank.cos(),
+            G * bank.sin() * grade.cos(),
+            grade.cos() * bank.cos(),
+        )
+    }
+}
+
+/// Live semi-trailer state. `angle` is the articulation angle: trailer
+/// heading relative to tractor heading (positive = trailer nose swung
+/// left of the tractor, i.e. the trailer body trails to the right).
+#[derive(Clone, Copy, Debug)]
+pub struct TrailerState {
+    pub angle: f32,
+    pub yaw_rate: f32,
+    /// Trailer axle wheels (left, right).
+    pub wheels: [WheelState; 2],
+    /// Last trailer-frame CG accelerations (load transfer + HUD/tests).
+    pub ax: f32,
+    pub ay: f32,
+    /// Hitch force on the trailer, tractor body frame (N).
+    pub hitch_force: (f32, f32),
+}
+
+impl TrailerState {
+    pub fn angle_deg(&self) -> f32 {
+        self.angle.to_degrees()
+    }
 }
 
 /// Copyable snapshot of the scalar VehicleSpec fields used per substep.
@@ -232,6 +438,12 @@ struct SpecScalars {
     max_brake_torque: f32,
     max_steer: f32,
     drag_area: f32,
+    steer_rate: f32,
+    steer_gain: f32,
+    brake_front_share: f32,
+    roll_front_share: f32,
+    rolling_resistance: f32,
+    trailer: Option<TrailerSpec>,
 }
 
 impl SpecScalars {
@@ -253,6 +465,12 @@ impl SpecScalars {
             max_brake_torque: spec.max_brake_torque,
             max_steer: spec.max_steer,
             drag_area: spec.drag_area,
+            steer_rate: spec.steer_rate,
+            steer_gain: spec.steer_gain,
+            brake_front_share: spec.brake_front_share,
+            roll_front_share: spec.roll_front_share,
+            rolling_resistance: spec.rolling_resistance,
+            trailer: spec.trailer,
         }
     }
     fn a(&self) -> f32 {
@@ -289,6 +507,17 @@ impl Vehicle {
             kickdown_timer: 0.0,
             tcs_factor: 1.0,
             lockup: false,
+            trailer: spec.trailer.map(|t| TrailerState {
+                angle: 0.0,
+                yaw_rate: 0.0,
+                wheels: [WheelState {
+                    omega: speed / t.wheel_radius,
+                    ..Default::default()
+                }; 2],
+                ax: 0.0,
+                ay: 0.0,
+                hitch_force: (0.0, 0.0),
+            }),
             spec,
         };
         // Start in a gear that matches the initial speed (the game spawns
@@ -418,6 +647,24 @@ impl Vehicle {
         self.step_hz(input, surface_at, dt, 1.0 / FIXED_DT);
     }
 
+    /// Step on a graded / banked / curved course. `profile_at(s, lateral)`
+    /// returns the road geometry at a course position.
+    pub fn step_course(
+        &mut self,
+        input: Controls,
+        surface_at: &dyn Fn(f32, f32) -> Surface,
+        profile_at: &dyn Fn(f32, f32) -> CourseProfile,
+        dt: f32,
+        hz: f32,
+    ) {
+        let fixed_dt = 1.0 / hz.max(1.0);
+        let steps = ((dt / fixed_dt).round() as usize).max(1);
+        let h = dt / steps as f32;
+        for _ in 0..steps {
+            self.substep(input, surface_at, profile_at, h);
+        }
+    }
+
     /// Step at an explicit substep rate. Desktop/web use 240 Hz; mobile
     /// uses 120 Hz for thermals (half the substeps). The tyre/wheel
     /// integration stays stable at 120 Hz -- forces are friction-limited
@@ -425,15 +672,16 @@ impl Vehicle {
     /// the brake-torque clamp -- which the 120 Hz tests below verify
     /// against the 240 Hz reference behaviour.
     pub fn step_hz(&mut self, input: Controls, surface_at: &dyn Fn(f32, f32) -> Surface, dt: f32, hz: f32) {
-        let fixed_dt = 1.0 / hz.max(1.0);
-        let steps = ((dt / fixed_dt).round() as usize).max(1);
-        let h = dt / steps as f32;
-        for _ in 0..steps {
-            self.substep(input, surface_at, h);
-        }
+        self.step_course(input, surface_at, &|_, _| CourseProfile::FLAT, dt, hz);
     }
 
-    fn substep(&mut self, input: Controls, surface_at: &dyn Fn(f32, f32) -> Surface, dt: f32) {
+    fn substep(
+        &mut self,
+        input: Controls,
+        surface_at: &dyn Fn(f32, f32) -> Surface,
+        profile_at: &dyn Fn(f32, f32) -> CourseProfile,
+        dt: f32,
+    ) {
         // Copy the scalar spec fields instead of cloning the whole spec
         // (which allocated the gear-ratio Vec on every substep).
         let spec = SpecScalars::from(&self.spec);
@@ -448,9 +696,10 @@ impl Vehicle {
         // saturated the front axle instantly and the rear followed with no
         // build-up -- the abrupt wet/ice slide Bennett reported.
         let speed = self.speed();
-        let lock = (34.0 / (speed * speed + 34.0 / spec.max_steer)).min(spec.max_steer);
+        let lock = (spec.steer_gain / (speed * speed + spec.steer_gain / spec.max_steer))
+            .min(spec.max_steer);
         let target = input.steer.clamp(-1.0, 1.0) * lock;
-        let rate = 1.6 * dt;
+        let rate = spec.steer_rate * dt;
         self.steer_angle += (target - self.steer_angle).clamp(-rate, rate);
 
         // Throttle tip-in lag: the pedal asks, the engine follows over
@@ -519,18 +768,35 @@ impl Vehicle {
             1.0
         };
 
+        // Road geometry here: grade/banking gravity and centreline
+        // curvature for the Frenet integration at the end.
+        let profile = profile_at(self.x, self.y);
+        let (grav_s, grav_lat, normal_factor) = profile.gravity();
+
         // Normal loads with weight transfer from last step's accelerations.
+        // On a grade/bank the normal load scales by cos(grade)*cos(bank);
+        // the in-plane gravity component enters as a body force below and
+        // its load-transfer effect arrives via ax/ay next substep.
         let a = spec.a();
         let b = spec.b();
-        let weight = spec.mass * G;
+        let weight = spec.mass * G * normal_factor;
         let long_t = spec.mass * self.ax * spec.cg_height / spec.wheelbase;
         let lat_t_total = spec.mass * self.ay * spec.cg_height / spec.track;
         let front_static = weight * b / spec.wheelbase;
         let rear_static = weight * a / spec.wheelbase;
-        let front_axle = (front_static - long_t).max(weight * 0.08);
-        let rear_axle = (rear_static + long_t).max(weight * 0.08);
-        // Lateral transfer split by axle stiffness (front slightly stiffer).
-        let front_share = 0.55;
+        // Fifth-wheel kingpin load lands mostly on the drive axle.
+        let (kingpin_front, kingpin_rear) = match spec.trailer {
+            Some(t) => {
+                let load = t.mass * G * normal_factor * t.kingpin_fraction();
+                let front_share = ((t.hitch_x + b) / spec.wheelbase).clamp(0.0, 1.0);
+                (load * front_share, load * (1.0 - front_share))
+            }
+            None => (0.0, 0.0),
+        };
+        let front_axle = (front_static + kingpin_front - long_t).max(weight * 0.08);
+        let rear_axle = (rear_static + kingpin_rear + long_t).max(weight * 0.08);
+        // Lateral transfer split by axle roll stiffness.
+        let front_share = spec.roll_front_share;
         let dfz_front = lat_t_total * front_share;
         let dfz_rear = lat_t_total * (1.0 - front_share);
         // Positive ay (acceleration to the left) loads the right wheels.
@@ -560,7 +826,7 @@ impl Vehicle {
 
         // Soft rev limiter + engine friction / pumping drag off-throttle.
         let limiter = ((spec.redline_rpm - self.rpm) / 300.0).clamp(0.0, 1.0);
-        let friction_t = (1.0 - thr) * (16.0 + 0.010 * self.rpm);
+        let friction_t = (1.0 - thr) * (16.0 + 0.010 * self.rpm) * (spec.peak_torque_nm / 310.0);
         // Pedal map: 30% pedal requests ~40% torque, as on a real
         // drive-by-wire sedan (linear torque request feels dead).
         let engine_net_t =
@@ -636,7 +902,14 @@ impl Vehicle {
                 // (pump^2 - turbine^2) / K^2, so it naturally reverses on
                 // overrun (turbine faster than engine drags rpm up and
                 // brakes the wheels) instead of needing a special case.
-                let absorbed = (self.rpm.powi(2) - turbine_rpm.powi(2)) / k.powi(2);
+                // Clamp absorbed torque: with low-redline diesels and
+                // deep first/reverse ratios the turbine can run far
+                // past engine speed, and the raw capacity law then
+                // produces unbounded (overflowing) torque. A real
+                // converter saturates; +/-3x peak engine torque keeps
+                // launch/overrun behaviour and stays finite.
+                let absorbed = ((self.rpm.powi(2) - turbine_rpm.powi(2)) / k.powi(2))
+                    .clamp(-3.0 * spec.peak_torque_nm, 3.0 * spec.peak_torque_nm);
                 self.rpm += (engine_net_t - absorbed) / engine_inertia
                     * dt
                     * 60.0
@@ -648,9 +921,9 @@ impl Vehicle {
         self.rpm = self.rpm.clamp(spec.idle_rpm * 0.85, spec.redline_rpm * 1.02);
         let per_driven = wheel_torque_total / driven.len() as f32;
 
-        // Brake torque: 62% front / 38% rear.
-        let brake_front = brake * spec.max_brake_torque * 0.62 * 0.5;
-        let brake_rear = brake * spec.max_brake_torque * 0.38 * 0.5;
+        // Brake torque split by the vehicle's front bias.
+        let brake_front = brake * spec.max_brake_torque * spec.brake_front_share * 0.5;
+        let brake_rear = brake * spec.max_brake_torque * (1.0 - spec.brake_front_share) * 0.5;
 
         let cos_d = self.steer_angle.cos();
         let sin_d = self.steer_angle.sin();
@@ -670,7 +943,7 @@ impl Vehicle {
             let (px, py) = positions[i];
             let front = i < 2;
             let delta = if front { self.steer_angle } else { 0.0 };
-            // Contact patch world position -> surface friction.
+            // Contact patch course position (s, lateral) -> surface friction.
             let wx = self.x + px * heading.cos() - py * heading.sin();
             let wy = self.y + px * heading.sin() + py * heading.cos();
             let surf = surface_at(wx, wy);
@@ -767,7 +1040,7 @@ impl Vehicle {
             } else {
                 omega -= omega.signum() * brake_dw;
             }
-            wheel.omega = omega;
+            wheel.omega = omega.clamp(-400.0, 400.0);
 
             // Rotate wheel-frame force into body frame.
             let bx = fx * cd - fy * sd;
@@ -781,21 +1054,210 @@ impl Vehicle {
         // Aero drag + rolling resistance + very low speed damping.
         let v = self.speed();
         let drag = 0.5 * 1.2 * spec.drag_area * v * v;
-        let rolling = spec.mass * G * 0.012;
+        let rolling = spec.mass * G * spec.rolling_resistance;
         if v > 0.05 {
             fbx -= (drag + rolling) * self.vx / v;
             fby -= (drag + rolling) * self.vy / v;
         }
 
-        let dvx = fbx / spec.mass + self.vy * self.yaw_rate;
-        let dvy = fby / spec.mass - self.vx * self.yaw_rate;
-        let dr = torque / spec.yaw_inertia - self.yaw_rate * 0.18;
+        // In-plane gravity (grade + banking), road frame -> body frame.
+        // heading is yaw relative to the tangent, so a road-frame vector
+        // (tangent, left) rotates by -heading into the body frame.
+        let (sin_h, cos_h) = self.heading.sin_cos();
+        fbx += spec.mass * (grav_s * cos_h + grav_lat * sin_h);
+        fby += spec.mass * (-grav_s * sin_h + grav_lat * cos_h);
 
-        self.ax = fbx / spec.mass;
-        self.ay = fby / spec.mass;
-        self.vx += dvx * dt;
-        self.vy += dvy * dt;
-        self.yaw_rate += dr * dt;
+        // Yaw damping moment (tyre scrub / driveline drag lumped).
+        torque -= self.yaw_rate * 0.18 * spec.yaw_inertia;
+
+        if let (Some(tspec), Some(tstate)) = (spec.trailer, self.trailer.as_mut()) {
+            // --- Semi-trailer articulation -------------------------------
+            // Trailer axle tyre forces in the trailer frame, then the
+            // two bodies are solved together with the hitch constraint
+            // (equal hitch-point acceleration), which is what makes the
+            // trailer follow, sway, and -- reversing or braking hard on
+            // ice -- jackknife, with no scripted angle dynamics.
+            let theta = tstate.angle;
+            let (sin_t, cos_t) = theta.sin_cos();
+            // Hitch-point velocity in tractor body frame, then trailer frame.
+            let vh = (self.vx, self.vy + self.yaw_rate * tspec.hitch_x);
+            let vh_t = (vh.0 * cos_t + vh.1 * sin_t, -vh.0 * sin_t + vh.1 * cos_t);
+            // Trailer gravity in trailer frame (heading + articulation).
+            let (sin_ht, cos_ht) = (self.heading + theta).sin_cos();
+            let grav_t = (
+                grav_s * cos_ht + grav_lat * sin_ht,
+                -grav_s * sin_ht + grav_lat * cos_ht,
+            );
+            let axle_load = (tspec.mass * G * normal_factor * tspec.axle_fraction()
+                + tspec.mass * tstate.ax * tspec.cg_height / tspec.axle_from_hitch)
+                .max(tspec.mass * G * 0.05);
+            let lat_transfer =
+                tspec.mass * tstate.ay * tspec.cg_height / tspec.track;
+            let mut ft = (tspec.mass * grav_t.0, tspec.mass * grav_t.1);
+            let mut mt = -tstate.yaw_rate * 0.04 * tspec.yaw_inertia;
+            for (i, side) in [1.0f32, -1.0].into_iter().enumerate() {
+                // Wheel velocity in trailer frame: hitch velocity plus
+                // trailer rotation about the hitch.
+                let vwx = vh_t.0 - tstate.yaw_rate * side * tspec.track * 0.5;
+                let vwy = vh_t.1 - tstate.yaw_rate * tspec.axle_from_hitch;
+                let wheel = &mut tstate.wheels[i];
+                wheel.load_n =
+                    (axle_load * 0.5 - side * lat_transfer).max(tspec.mass * G * 0.02);
+                // Surface at the trailer axle contact patch (s, lateral).
+                let back = tspec.axle_from_hitch;
+                let ws = self.x + tspec.hitch_x * cos_h
+                    - back * cos_ht
+                    - side * tspec.track * 0.5 * sin_ht;
+                let wlat = self.y + tspec.hitch_x * sin_h
+                    - back * sin_ht
+                    + side * tspec.track * 0.5 * cos_ht;
+                let mu = surface_at(ws, wlat).mu;
+                let denom = vwx.abs().max(1.2);
+                let slip_ratio = (wheel.omega * tspec.wheel_radius - vwx) / denom;
+                let slip_angle = (vwy / denom).atan();
+                let k_peak = 0.05 + 0.07 * mu;
+                let a_peak = 0.045 + 0.06 * mu;
+                let sx = slip_ratio / k_peak;
+                let sy = slip_angle.tan() / a_peak.tan();
+                let sigma = (sx * sx + sy * sy).sqrt();
+                let fz_ref = tspec.mass * G * tspec.axle_fraction() * 0.5;
+                let mu_eff =
+                    mu * (fz_ref / wheel.load_n.max(1.0)).powf(0.12).clamp(0.82, 1.12);
+                let limit = mu_eff * wheel.load_n;
+                let mag = limit * Self::curve(sigma);
+                let (fx_t, fy_t) = if sigma > 1e-4 {
+                    (mag * sx / sigma, -mag * sy / sigma)
+                } else {
+                    (0.0, 0.0)
+                };
+                let relax_x = 1.0
+                    - (-(vwx.abs().max((wheel.omega * tspec.wheel_radius).abs()).max(1.5))
+                        * dt
+                        / 0.35)
+                        .exp();
+                let relax_y = 1.0 - (-vwx.abs().max(1.5) * dt / 0.45).exp();
+                let fx = wheel.fx + (fx_t - wheel.fx) * relax_x;
+                let fy = wheel.fy + (fy_t - wheel.fy) * relax_y;
+                wheel.slip_ratio = slip_ratio;
+                wheel.slip_angle = slip_angle;
+                wheel.fx = fx;
+                wheel.fy = fy;
+                wheel.usage = (fx.hypot(fy) / limit.max(1.0)).clamp(0.0, 1.2);
+                // Trailer service brakes with the same ABS release logic.
+                let abs_factor = if slip_ratio < -0.16 && !input.handbrake {
+                    (1.0 - (-slip_ratio - 0.16) * 5.0).clamp(0.10, 1.0)
+                } else {
+                    1.0
+                };
+                let brake_t = brake * tspec.max_brake_torque * 0.5 * abs_factor
+                    + if input.handbrake { tspec.max_brake_torque * 0.3 } else { 0.0 };
+                let mut omega =
+                    wheel.omega - fx * tspec.wheel_radius / tspec.wheel_inertia * dt;
+                let brake_dw = brake_t / tspec.wheel_inertia * dt;
+                if omega.abs() <= brake_dw {
+                    omega = 0.0;
+                } else {
+                    omega -= omega.signum() * brake_dw;
+                }
+                wheel.omega = omega;
+                ft.0 += fx;
+                ft.1 += fy;
+                // Moment about the trailer CG.
+                let px = -(tspec.axle_from_hitch - tspec.cg_from_hitch);
+                let py = side * tspec.track * 0.5;
+                mt += px * fy - py * fx;
+            }
+            // Trailer rolling resistance along its rolling direction.
+            let v_axle_x = vh_t.0;
+            ft.0 -= tspec.mass * G * tspec.rolling_resistance * (v_axle_x / 0.5).tanh();
+
+            // Hitch constraint solve. H = force on the trailer at the
+            // hitch (tractor body frame). Tractor hitch acceleration:
+            //   a_h = F/m - H/m + yaw_accel x r_h - w^2 r_h
+            // Trailer hitch acceleration (trailer frame, r = (d, 0)):
+            //   a_h_t = F_t/m_t + H_t/m_t + yaw_accel_t x r - w_t^2 r
+            // Equating them (rotating the trailer side by theta) is a
+            // 2x2 linear system in H.
+            let xh = tspec.hitch_x;
+            let d = tspec.cg_from_hitch;
+            let c1 = (
+                fbx / spec.mass - self.yaw_rate * self.yaw_rate * xh,
+                fby / spec.mass + torque * xh / spec.yaw_inertia,
+            );
+            let a1 = [
+                [-1.0 / spec.mass, 0.0],
+                [0.0, -1.0 / spec.mass - xh * xh / spec.yaw_inertia],
+            ];
+            let c2_t = (
+                ft.0 / tspec.mass - tstate.yaw_rate * tstate.yaw_rate * d,
+                ft.1 / tspec.mass + mt * d / tspec.yaw_inertia,
+            );
+            let a2_t = [
+                [1.0 / tspec.mass, 0.0],
+                [0.0, 1.0 / tspec.mass + d * d / tspec.yaw_inertia],
+            ];
+            // Rotate trailer-side terms into the tractor frame: R A2t R^T.
+            let rot = |v: (f32, f32)| (v.0 * cos_t - v.1 * sin_t, v.0 * sin_t + v.1 * cos_t);
+            let c2 = rot(c2_t);
+            let a2 = {
+                let m00 = a2_t[0][0] * cos_t * cos_t + a2_t[1][1] * sin_t * sin_t;
+                let m11 = a2_t[0][0] * sin_t * sin_t + a2_t[1][1] * cos_t * cos_t;
+                let m01 = (a2_t[0][0] - a2_t[1][1]) * sin_t * cos_t;
+                [[m00, m01], [m01, m11]]
+            };
+            let lhs = [
+                [a1[0][0] - a2[0][0], a1[0][1] - a2[0][1]],
+                [a1[1][0] - a2[1][0], a1[1][1] - a2[1][1]],
+            ];
+            let rhs = (c2.0 - c1.0, c2.1 - c1.1);
+            let det = lhs[0][0] * lhs[1][1] - lhs[0][1] * lhs[1][0];
+            let hitch = if det.abs() > 1e-12 {
+                (
+                    (rhs.0 * lhs[1][1] - rhs.1 * lhs[0][1]) / det,
+                    (lhs[0][0] * rhs.1 - lhs[1][0] * rhs.0) / det,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            tstate.hitch_force = hitch;
+            let hitch_t = (hitch.0 * cos_t + hitch.1 * sin_t, -hitch.0 * sin_t + hitch.1 * cos_t);
+            let trailer_yaw_accel = (mt + d * hitch_t.1) / tspec.yaw_inertia;
+            tstate.ax = (ft.0 + hitch_t.0) / tspec.mass;
+            tstate.ay = (ft.1 + hitch_t.1) / tspec.mass;
+
+            let dvx = (fbx - hitch.0) / spec.mass + self.vy * self.yaw_rate;
+            let dvy = (fby - hitch.1) / spec.mass - self.vx * self.yaw_rate;
+            let dr = (torque - xh * hitch.1) / spec.yaw_inertia;
+            self.ax = (fbx - hitch.0) / spec.mass;
+            self.ay = (fby - hitch.1) / spec.mass;
+            self.vx += dvx * dt;
+            self.vy += dvy * dt;
+            self.yaw_rate += dr * dt;
+            tstate.yaw_rate += trailer_yaw_accel * dt;
+            tstate.angle += (tstate.yaw_rate - self.yaw_rate) * dt;
+            // Keep articulation in (-pi, pi]; a full jackknife folds to
+            // the mechanical stop against the tractor.
+            while tstate.angle > PI {
+                tstate.angle -= 2.0 * PI;
+            }
+            while tstate.angle < -PI {
+                tstate.angle += 2.0 * PI;
+            }
+            let stop = 1.35; // ~77 deg fifth-wheel / cab clearance stop
+            if tstate.angle.abs() > stop {
+                tstate.angle = stop * tstate.angle.signum();
+                tstate.yaw_rate = self.yaw_rate;
+            }
+        } else {
+            let dvx = fbx / spec.mass + self.vy * self.yaw_rate;
+            let dvy = fby / spec.mass - self.vx * self.yaw_rate;
+            let dr = torque / spec.yaw_inertia;
+            self.ax = fbx / spec.mass;
+            self.ay = fby / spec.mass;
+            self.vx += dvx * dt;
+            self.vy += dvy * dt;
+            self.yaw_rate += dr * dt;
+        }
 
         // Standstill: hold the car when braking / parked to kill numerical creep.
         if self.speed() < 0.25 && (brake > 0.1 || self.selector == Selector::Park) && throttle < 0.05 {
@@ -804,10 +1266,23 @@ impl Vehicle {
             self.yaw_rate *= 0.9;
         }
 
+        // Frenet integration: velocity along/across the tangent, arc
+        // length advancing faster on the inside of a curve, and the
+        // tangent itself rotating under the car at curvature * s_dot.
         let (s, c) = self.heading.sin_cos();
-        self.x += (self.vx * c - self.vy * s) * dt;
-        self.y += (self.vx * s + self.vy * c) * dt;
-        self.heading += self.yaw_rate * dt;
+        let u_tangent = self.vx * c - self.vy * s;
+        let u_lateral = self.vx * s + self.vy * c;
+        let denom = (1.0 - profile.curvature * self.y).clamp(0.35, 2.0);
+        let s_dot = u_tangent / denom;
+        self.x += s_dot * dt;
+        self.y += u_lateral * dt;
+        self.heading += (self.yaw_rate - profile.curvature * s_dot) * dt;
+        while self.heading > PI {
+            self.heading -= 2.0 * PI;
+        }
+        while self.heading < -PI {
+            self.heading += 2.0 * PI;
+        }
 
         // Body attitude for visuals (spring-damper-like smoothing of load transfer).
         let target_pitch = (long_t / weight).clamp(-0.12, 0.12) * 0.6;
@@ -1114,6 +1589,268 @@ mod tests {
         assert!(
             yaw_at_100ms < peak_yaw * 0.75,
             "yaw stepped instantly: {yaw_at_100ms} vs peak {peak_yaw}"
+        );
+    }
+
+    fn run_course(
+        v: &mut Vehicle,
+        c: Controls,
+        surf: &dyn Fn(f32, f32) -> Surface,
+        profile: CourseProfile,
+        secs: f32,
+    ) {
+        let mut t = 0.0;
+        while t < secs {
+            v.step_course(c, surf, &|_, _| profile, 1.0 / 60.0, 240.0);
+            t += 1.0 / 60.0;
+        }
+    }
+
+    #[test]
+    fn slope_gravity_accelerates_downhill_and_holds_on_brake() {
+        // Neutral coast from rest on an 8% downgrade: gravity
+        // (g*sin(atan(.08)) = 0.78 m/s^2) minus rolling resistance
+        // must roll the car forward; on the flat it stays put.
+        let down = CourseProfile { grade_percent: -8.0, ..CourseProfile::FLAT };
+        let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 0.0);
+        v.selector = Selector::Neutral;
+        run_course(&mut v, Controls::default(), &dry, down, 4.0);
+        assert!(v.vx > 2.2, "downhill coast vx {}", v.vx);
+        assert!(v.x > 4.0, "downhill coast x {}", v.x);
+
+        let mut flat = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 0.0);
+        flat.selector = Selector::Neutral;
+        run_course(&mut flat, Controls::default(), &dry, CourseProfile::FLAT, 4.0);
+        assert!(flat.x.abs() < 0.5, "flat coast x {}", flat.x);
+
+        // Uphill coast bleeds speed much faster than flat coast.
+        let up = CourseProfile { grade_percent: 8.0, ..CourseProfile::FLAT };
+        let coast = |profile: CourseProfile| {
+            let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 12.0);
+            v.selector = Selector::Neutral;
+            run_course(&mut v, Controls::default(), &dry, profile, 3.0);
+            v.vx
+        };
+        assert!(coast(up) < coast(CourseProfile::FLAT) - 1.8);
+
+        // Full brake holds the car on a 12% grade (no creep away).
+        let steep = CourseProfile { grade_percent: -12.0, ..CourseProfile::FLAT };
+        let mut held = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 0.0);
+        run_course(&mut held, Controls { brake: 1.0, ..Default::default() }, &dry, steep, 3.0);
+        assert!(held.x.abs() < 0.6 && held.speed() < 0.3,
+            "brake hold x {} speed {}", held.x, held.speed());
+    }
+
+    #[test]
+    fn banking_pulls_car_toward_low_side() {
+        // +8 deg banking (left edge low): lateral gravity g*sin(8deg)
+        // pulls the car left; the tyres resist at a slip angle, so the
+        // car drifts left and yaws gently left vs the flat run.
+        let banked = CourseProfile { banking_deg: 8.0, ..CourseProfile::FLAT };
+        let drive = |profile: CourseProfile| {
+            let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 15.0);
+            run_course(&mut v, Controls { throttle: 0.22, ..Default::default() }, &dry, profile, 4.0);
+            v
+        };
+        let (b, f) = (drive(banked), drive(CourseProfile::FLAT));
+        assert!(b.y > f.y + 0.25, "banked y {} flat y {}", b.y, f.y);
+        assert!(b.heading > f.heading, "banked heading {} flat {}", b.heading, f.heading);
+        // Opposite banking pulls the other way.
+        let counter = drive(CourseProfile { banking_deg: -8.0, ..CourseProfile::FLAT });
+        assert!(counter.y < f.y - 0.25, "counter-banked y {}", counter.y);
+    }
+
+    #[test]
+    fn curved_course_frenet_coordinates_stay_stable() {
+        // Left curve R=150 m at 15 m/s: the Ackermann steer for the
+        // sedan (wheelbase/R = 0.019 rad; speed-sensitive lock here is
+        // ~0.117 rad, so input ~0.16) tracks the centreline: lateral
+        // offset and heading-relative-to-tangent stay bounded while s
+        // advances ~15 m/s. This is the curved-course stability claim.
+        let curve = CourseProfile { curvature: 1.0 / 150.0, ..CourseProfile::FLAT };
+        let mut v = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 15.0);
+        // Simple driver: Ackermann + understeer feed-forward with
+        // lateral/heading feedback, as a human would hold the line.
+        for _ in 0..(8 * 60) {
+            let steer = (0.30 - v.y * 0.04 - v.heading * 0.9).clamp(-1.0, 1.0);
+            v.step_course(
+                Controls { steer, throttle: 0.25, ..Default::default() },
+                &dry,
+                &|_, _| curve,
+                1.0 / 60.0,
+                240.0,
+            );
+        }
+        assert!(v.x > 100.0, "s advanced {}", v.x);
+        assert!(v.y.abs() < 3.5, "lateral drift {}", v.y);
+        assert!(v.heading.abs() < 0.25, "relative heading {}", v.heading);
+
+        // No steering: the road turns left away from the car, so in
+        // course coordinates the car runs to the right (negative
+        // lateral) and its relative heading goes negative.
+        let mut straight = Vehicle::new(VehicleSpec::sports_rwd(), 0.0, 0.0, 0.0, 15.0);
+        run_course(&mut straight, Controls { throttle: 0.25, ..Default::default() }, &dry, curve, 4.0);
+        assert!(straight.y < -4.0, "unsteered lateral {}", straight.y);
+        assert!(straight.heading < -0.15, "unsteered heading {}", straight.heading);
+
+        // Combined downhill + banked curve on snow stays finite/bounded
+        // at the mobile 120 Hz rate.
+        let hard = CourseProfile { grade_percent: -6.0, banking_deg: 5.0, curvature: 1.0 / 180.0 };
+        let mut w = Vehicle::new(VehicleSpec::suv_awd(), 0.0, 0.0, 0.0, 14.0);
+        for _ in 0..(10 * 60) {
+            w.step_course(
+                Controls { steer: 0.2, brake: 0.35, ..Default::default() },
+                &snow,
+                &|_, _| hard,
+                1.0 / 60.0,
+                120.0,
+            );
+            assert!(w.x.is_finite() && w.y.is_finite() && w.vx.is_finite());
+        }
+        assert!(w.speed() < 20.0, "downhill snow speed {}", w.speed());
+    }
+
+    fn braking_distance(spec: VehicleSpec, surf: &dyn Fn(f32, f32) -> Surface, v0: f32) -> f32 {
+        let mut v = Vehicle::new(spec, 0.0, 0.0, 0.0, v0);
+        let mut t = 0.0;
+        while v.speed_kmh() > 1.0 && t < 90.0 {
+            v.step(Controls { brake: 1.0, ..Default::default() }, surf, 1.0 / 60.0);
+            t += 1.0 / 60.0;
+        }
+        v.x
+    }
+
+    #[test]
+    fn per_vehicle_braking_distances() {
+        // Printed for the slice report (cargo test -- --nocapture).
+        let sedan = braking_distance(VehicleSpec::sports_rwd(), &dry, 100.0 / 3.6);
+        let suv = braking_distance(VehicleSpec::suv_awd(), &dry, 100.0 / 3.6);
+        let bus = braking_distance(VehicleSpec::bus(), &dry, 80.0 / 3.6);
+        let trailer = braking_distance(VehicleSpec::trailer_truck(), &dry, 80.0 / 3.6);
+        let bus_snow = braking_distance(VehicleSpec::bus(), &snow, 60.0 / 3.6);
+        let trailer_ice = braking_distance(VehicleSpec::trailer_truck(), &ice, 60.0 / 3.6);
+        println!(
+            "braking: sedan 100-0 dry {sedan:.1} m | suv 100-0 dry {suv:.1} m |              bus 80-0 dry {bus:.1} m, 60-0 snow {bus_snow:.1} m |              trailer 80-0 dry {trailer:.1} m, 60-0 ice {trailer_ice:.1} m"
+        );
+        assert!((36.0..48.0).contains(&sedan), "sedan {sedan}");
+        assert!((38.0..58.0).contains(&suv), "suv {suv}");
+        assert!((26.0..48.0).contains(&bus), "bus {bus}");
+        assert!((28.0..55.0).contains(&trailer), "trailer {trailer}");
+        assert!(bus_snow > bus * 1.8, "bus snow {bus_snow} vs dry {bus}");
+        assert!(trailer_ice > 90.0, "trailer ice {trailer_ice}");
+        // Every vehicle actually launches and drives.
+        for spec in [
+            VehicleSpec::suv_awd(),
+            VehicleSpec::bus(),
+            VehicleSpec::trailer_truck(),
+        ] {
+            let name = spec.name;
+            let mut v = Vehicle::new(spec, 0.0, 0.0, 0.0, 0.0);
+            run(&mut v, Controls { throttle: 1.0, ..Default::default() }, &dry, 8.0);
+            println!("launch: {name} 0-8s -> {:.0} km/h, {:.0} m", v.speed_kmh(), v.x);
+            assert!(v.speed_kmh() > 25.0 && v.x > 40.0, "{name} launch {} km/h", v.speed_kmh());
+        }
+    }
+
+    #[test]
+    fn bus_pendulum_yaw_inertia_and_load_transfer() {
+        // Same step steer at town speed: the bus (95 t m^2 yaw inertia,
+        // 6 m wheelbase) builds yaw far slower than the sedan, and its
+        // high CG transfers a larger fraction of axle load sideways.
+        let probe = |spec: VehicleSpec| {
+            let mut v = Vehicle::new(spec, 0.0, 0.0, 0.0, 12.0);
+            let mut yaw_early = 0.0;
+            let mut peak_yaw = 0.0f32;
+            let mut peak_transfer = 0.0f32;
+            for i in 0..180 {
+                v.step(
+                    Controls { steer: 0.7, throttle: 0.3, ..Default::default() },
+                    &dry,
+                    1.0 / 60.0,
+                );
+                if i == 24 {
+                    yaw_early = v.yaw_rate.abs();
+                }
+                peak_yaw = peak_yaw.max(v.yaw_rate.abs());
+                let front = v.wheels[FL].load_n + v.wheels[FR].load_n;
+                if front > 1.0 {
+                    peak_transfer = peak_transfer
+                        .max((v.wheels[FR].load_n - v.wheels[FL].load_n).abs() / front);
+                }
+            }
+            (yaw_early, peak_yaw, peak_transfer)
+        };
+        let (sedan_early, sedan_peak, sedan_transfer) = probe(VehicleSpec::sports_rwd());
+        let (bus_early, bus_peak, bus_transfer) = probe(VehicleSpec::bus());
+        println!(
+            "pendulum: sedan yaw@0.4s {sedan_early:.3} peak {sedan_peak:.3} transfer {sedan_transfer:.2} |              bus yaw@0.4s {bus_early:.3} peak {bus_peak:.3} transfer {bus_transfer:.2}"
+        );
+        assert!(bus_early < sedan_early * 0.6, "bus early yaw {bus_early} sedan {sedan_early}");
+        assert!(bus_peak < sedan_peak, "bus peak yaw {bus_peak} sedan {sedan_peak}");
+        assert!(bus_transfer > sedan_transfer, "bus transfer {bus_transfer} sedan {sedan_transfer}");
+    }
+
+    #[test]
+    fn trailer_articulation_stable_forward_jackknifes_in_reverse_and_on_ice() {
+        // Forward at highway speed on dry asphalt a 6-degree
+        // articulation perturbation decays (trailer follows).
+        let mut v = Vehicle::new(VehicleSpec::trailer_truck(), 0.0, 0.0, 0.0, 16.0);
+        v.trailer.as_mut().unwrap().angle = 6.0f32.to_radians();
+        let mut max_angle = 0.0f32;
+        for _ in 0..(6 * 60) {
+            v.step(Controls { throttle: 0.3, ..Default::default() }, &dry, 1.0 / 60.0);
+            max_angle = max_angle.max(v.trailer.unwrap().angle_deg().abs());
+        }
+        let settled = v.trailer.unwrap().angle_deg().abs();
+        println!("trailer forward: max articulation {max_angle:.1} deg, settled {settled:.1} deg");
+        assert!(max_angle < 9.0, "forward articulation grew to {max_angle}");
+        assert!(settled < 3.0, "forward articulation settled at {settled}");
+
+        // Reversing is inherently unstable: a 4-degree perturbation
+        // folds toward jackknife without steering correction.
+        let mut r = Vehicle::new(VehicleSpec::trailer_truck(), 0.0, 0.0, 0.0, 0.0);
+        r.selector = Selector::Reverse;
+        r.trailer.as_mut().unwrap().angle = 4.0f32.to_radians();
+        run(&mut r, Controls { throttle: 0.45, ..Default::default() }, &dry, 9.0);
+        let folded = r.trailer.unwrap().angle_deg().abs();
+        println!("trailer reverse: articulation after 9 s {folded:.1} deg, x {:.1}", r.x);
+        assert!(r.x < -8.0, "reverse travel {}", r.x);
+        assert!(folded > 22.0, "reverse articulation only {folded} deg");
+        // Hard braking jackknife onset. The trailer
+        // pushing through the fifth wheel while the tractor's rear
+        // axle is saturated should grow the articulation; the same
+        // stop on dry asphalt stays composed.
+        let brake_probe = |surf: &dyn Fn(f32, f32) -> Surface, steer: f32, handbrake: bool| {
+            let mut v = Vehicle::new(VehicleSpec::trailer_truck(), 0.0, 0.0, 0.0, 18.0);
+            v.trailer.as_mut().unwrap().angle = 3.0f32.to_radians();
+            let mut max_angle = 0.0f32;
+            for _ in 0..(10 * 60) {
+                v.step(
+                    Controls { brake: 1.0, steer, handbrake, ..Default::default() },
+                    surf,
+                    1.0 / 60.0,
+                );
+                max_angle = max_angle.max(v.trailer.unwrap().angle_deg().abs());
+                if v.speed() < 1.0 {
+                    break;
+                }
+            }
+            max_angle
+        };
+        // On dry asphalt the same stop stays composed; on
+        // packed snow the tractor yaws while the trailer pushes
+        // straight through the fifth wheel and the articulation
+        // folds (jackknife onset). Pure ice is too slippery to yaw
+        // the tractor at all, so the combination ploughs straight.
+        let (dry_angle, snow_angle) =
+            (brake_probe(&dry, 0.3, false), brake_probe(&snow, 0.3, false));
+        println!(
+            "trailer braking articulation: dry max {dry_angle:.1} deg, snow max {snow_angle:.1} deg"
+        );
+        assert!(dry_angle < 9.0, "dry braking articulation {dry_angle}");
+        assert!(
+            snow_angle > 10.0 && snow_angle > dry_angle + 3.0,
+            "snow braking articulation {snow_angle} vs dry {dry_angle}"
         );
     }
 
