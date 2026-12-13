@@ -4,6 +4,7 @@
 mod physics;
 
 mod environment;
+mod stage;
 
 use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -18,8 +19,8 @@ use bevy::window::{PresentMode, PrimaryWindow};
 use std::collections::HashMap;
 use physics::*;
 
-const ROAD_LENGTH: f32 = 1400.0;
-const ROAD_HALF_WIDTH: f32 = 6.0;
+// Road length/width, surfaces, weather and objectives are stage
+// data now (see stage.rs); nothing stage-specific is hardcoded here.
 // The GLB's nose points along local +Z; rotate it onto the vehicle's
 // forward axis (+X at heading 0) so the cockpit faces down the road.
 const CAR_MODEL_YAW: f32 = std::f32::consts::FRAC_PI_2;
@@ -157,62 +158,6 @@ impl Default for Flow {
     }
 }
 
-/// One playable stage. `spec_index` plugs into `specs()`; locked stages
-/// carry their planned vehicle + steering lock so the per-stage vehicle
-/// work only has to add the model/physics and flip `spec_index` to Some.
-struct StageDef {
-    title: &'static str,
-    subtitle: &'static str,
-    vehicle: &'static str,
-    steering_wheel_lock_deg: f32,
-    spec_index: Option<usize>,
-}
-
-const STAGES: [StageDef; 4] = [
-    StageDef { title: "블랙아이스 교량", subtitle: "젖은 노면부터 빙판까지", vehicle: "후륜 세단", steering_wheel_lock_deg: 540.0, spec_index: Some(0) },
-    StageDef { title: "대관령 내리막", subtitle: "빙판 내리막 제동", vehicle: "SUV", steering_wheel_lock_deg: 576.0, spec_index: None },
-    StageDef { title: "폭설 시내", subtitle: "버스 펜듈럼 잡기", vehicle: "버스", steering_wheel_lock_deg: 1080.0, spec_index: None },
-    StageDef { title: "한계령 파이널", subtitle: "트레일러 잭나이프 주의", vehicle: "트레일러", steering_wheel_lock_deg: 900.0, spec_index: None },
-];
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Zone {
-    WetAsphalt,
-    BlackIce,
-    PackedSnow,
-    DryAsphalt,
-}
-
-impl Zone {
-    fn at(x: f32) -> Zone {
-        match x {
-            x if x < 250.0 => Zone::WetAsphalt,
-            x if x < 600.0 => Zone::BlackIce,
-            x if x < 900.0 => Zone::PackedSnow,
-            x if (1100.0..1200.0).contains(&x) => Zone::BlackIce,
-            _ => Zone::DryAsphalt,
-        }
-    }
-
-    fn surface(self) -> Surface {
-        // Peak friction coefficients vs real-world references for a
-        // sedan on summer/all-season tyres: dry asphalt 0.9-1.0, wet
-        // asphalt 0.5-0.7, packed snow 0.2-0.3, ice / black ice 0.1-0.2.
-        // (Wet was 0.78 -- nearly dry -- which made the wet zone feel
-        // wrong and the step down to ice a cliff.)
-        match self {
-            Zone::WetAsphalt => Surface { mu: 0.62, name: "WET ASPHALT" },
-            Zone::BlackIce => Surface { mu: 0.14, name: "BLACK ICE" },
-            Zone::PackedSnow => Surface { mu: 0.28, name: "PACKED SNOW" },
-            Zone::DryAsphalt => Surface { mu: 0.95, name: "DRY ASPHALT" },
-        }
-    }
-}
-
-fn surface_at(x: f32, _y: f32) -> Surface {
-    Zone::at(x).surface()
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Running,
@@ -222,8 +167,10 @@ enum Outcome {
 
 #[derive(Resource)]
 struct Game {
+    /// The stage definition being driven; every course/surface/
+    /// objective value comes from it.
+    stage: stage::StageDef,
     vehicle: Vehicle,
-    spec_index: usize,
     outcome: Outcome,
     elapsed: f32,
     rail_touches: u32,
@@ -234,16 +181,24 @@ struct Game {
     chase_cam: bool,
 }
 
-fn specs() -> [VehicleSpec; 3] {
-    [VehicleSpec::sports_rwd(), VehicleSpec::suv_awd(), VehicleSpec::delivery_fwd()]
-}
-
 impl Game {
-    fn new(spec_index: usize) -> Self {
-        let cones = vec![(180.0, 2.0), (320.0, -2.5), (430.0, 1.0), (700.0, -1.5), (820.0, 2.5), (1000.0, 0.0), (1250.0, -2.0)];
+    fn new(stage_index: usize) -> Self {
+        let stage = stage::catalog()[stage_index].clone();
+        let spec = stage
+            .vehicle_spec()
+            .expect("Game is only built for a playable stage");
+        let cones: Vec<(f32, f32)> =
+            stage.cones.iter().map(|cone| (cone.s, cone.lateral)).collect();
+        let start = stage.start;
         Self {
-            vehicle: Vehicle::new(specs()[spec_index].clone(), 0.0, 0.0, 0.0, 18.0),
-            spec_index,
+            vehicle: Vehicle::new(
+                spec,
+                start.s,
+                start.lateral,
+                start.heading_deg.to_radians(),
+                start.speed_mps,
+            ),
+            stage,
             outcome: Outcome::Running,
             elapsed: 0.0,
             rail_touches: 0,
@@ -310,8 +265,20 @@ fn main() {
             }),
             ..default()
         }))
-        .insert_resource(ClearColor(Color::srgb(0.55, 0.65, 0.78)))
-        .insert_resource(GlobalAmbientLight { color: Color::srgb(0.75, 0.82, 0.95), brightness: 650.0, ..default() })
+        // Scene lighting comes from the initial stage's weather data
+        // (stage 1's daytime values reproduce the original look).
+        .insert_resource(ClearColor({
+            let c = stage::initial_stage().weather.clear_color_srgb;
+            Color::srgb(c[0], c[1], c[2])
+        }))
+        .insert_resource(GlobalAmbientLight {
+            color: {
+                let c = stage::initial_stage().weather.ambient_color_srgb;
+                Color::srgb(c[0], c[1], c[2])
+            },
+            brightness: stage::initial_stage().weather.ambient_brightness,
+            ..default()
+        })
         .insert_resource(DirectionalLightShadowMap {
             size: if MOBILE { 1024 } else if cfg!(target_arch = "wasm32") { 2048 } else { 4096 },
         })
@@ -548,9 +515,8 @@ fn loading_step(
                 &assets,
                 &mut meshes,
                 &mut materials,
+                &game.stage,
                 &environment::EnvironmentConfig {
-                    road_length: ROAD_LENGTH,
-                    road_half_width: ROAD_HALF_WIDTH,
                     density: if MOBILE { 0.55 } else if cfg!(target_arch = "wasm32") { 0.85 } else { 1.0 },
                 },
             );
@@ -560,7 +526,7 @@ fn loading_step(
         1 if flow.load_frames >= 4 => {
             spawn_car_and_lights(&mut commands, &assets, &mut meshes, &mut materials, &game);
             if let Ok(camera) = cameras.single_mut() {
-                upgrade_camera(&mut commands, &assets, camera);
+                upgrade_camera(&mut commands, &assets, camera, &game.stage.weather);
             }
             flow.load_step = 2;
             flow.load_frames = 0;
@@ -702,9 +668,13 @@ fn spawn_car_and_lights(
         ..default()
     });
     commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(0.4, 0.4, ROAD_HALF_WIDTH * 2.0 + 1.0))),
+        Mesh3d(meshes.add(Cuboid::new(
+            0.4,
+            0.4,
+            game.stage.road_half_width_m() * 2.0 + 1.0,
+        ))),
         MeshMaterial3d(gate_mat),
-        Transform::from_xyz(ROAD_LENGTH, 5.5, 0.0),
+        Transform::from_xyz(game.stage.finish_s(), 5.5, 0.0),
     ));
 
     // Car.
@@ -724,14 +694,20 @@ fn spawn_car_and_lights(
 
     spawn_cabin(commands, meshes, materials);
 
-    // Sun aligned with the HDRI sun. Mobile gets a single 1024 cascade
+    // Sun aligned with the HDRI sun; direction/intensity/colour are
+    // the stage's weather data. Mobile gets a single 1024 cascade
     // with hardware filtering; desktop keeps 4096 x 4 Gaussian.
-    let sun_dir = Vec3::new(0.5283, 0.7420, 0.4128).normalize();
+    let weather = &game.stage.weather;
+    let sun_dir = Vec3::from_array(weather.sun_direction).normalize();
     commands.spawn((
         DirectionalLight {
-            illuminance: 18_000.0,
+            illuminance: weather.sun_illuminance,
             shadow_maps_enabled: true,
-            color: Color::srgb(1.0, 0.96, 0.88),
+            color: Color::srgb(
+                weather.sun_color_srgb[0],
+                weather.sun_color_srgb[1],
+                weather.sun_color_srgb[2],
+            ),
             ..default()
         },
         CascadeShadowConfigBuilder {
@@ -750,29 +726,33 @@ fn spawn_car_and_lights(
 /// loading screen is already presenting. Mobile: FXAA only (no TAA, no
 /// bloom — both were major first-launch pipeline-compile and per-frame
 /// costs). Web: SMAA + bloom. Desktop: TAA + bloom.
-fn upgrade_camera(commands: &mut Commands, assets: &AssetServer, camera: Entity) {
+fn upgrade_camera(commands: &mut Commands, assets: &AssetServer, camera: Entity, weather: &stage::WeatherDef) {
     let sky_diffuse = assets.load("environment_maps/sky_diffuse_rgb9e5.ktx2");
     let sky_specular = assets.load("environment_maps/sky_specular_rgb9e5.ktx2");
     let mut entity = commands.entity(camera);
     entity.insert((
         Hdr,
-        Exposure { ev100: 12.0 },
+        Exposure { ev100: weather.exposure_ev100 },
         Tonemapping::AcesFitted,
         if LOW_POWER { ShadowFilteringMethod::Hardware2x2 } else { ShadowFilteringMethod::Gaussian },
         Skybox {
             image: Some(sky_specular.clone()),
-            brightness: 3_000.0,
+            brightness: weather.skybox_brightness,
             ..default()
         },
         EnvironmentMapLight {
             diffuse_map: sky_diffuse,
             specular_map: sky_specular,
-            intensity: 1_700.0,
+            intensity: weather.env_intensity,
             ..default()
         },
         DistanceFog {
-            color: Color::linear_rgb(0.20, 0.26, 0.36),
-            falloff: FogFalloff::Exponential { density: 0.00075 },
+            color: Color::linear_rgb(
+                weather.fog_color_linear[0],
+                weather.fog_color_linear[1],
+                weather.fog_color_linear[2],
+            ),
+            falloff: FogFalloff::Exponential { density: weather.fog_density },
             ..default()
         },
     ));
@@ -942,7 +922,16 @@ fn input_and_physics(
         game.vehicle.selector = if game.vehicle.selector == Selector::Reverse { Selector::Drive } else { Selector::Reverse };
     }
 
-    game.vehicle.step_hz(controls, &surface_at, dt, if MOBILE { MOBILE_PHYSICS_HZ } else { DESKTOP_PHYSICS_HZ });
+    // Per-wheel surface from the stage's mu map (split-mu strips
+    // included): physics x is course s, physics y is lateral.
+    {
+        // Destructure so the surface closure can borrow the stage
+        // definition while the vehicle steps mutably.
+        let Game { stage: stage_def, vehicle, .. } = &mut *game;
+        let stage_def: &stage::StageDef = stage_def;
+        let surface_at = |s: f32, lateral: f32| stage_def.surface_at(s, lateral);
+        vehicle.step_hz(controls, &surface_at, dt, if MOBILE { MOBILE_PHYSICS_HZ } else { DESKTOP_PHYSICS_HZ });
+    }
     game.elapsed += dt;
     game.top_speed_kmh = game.top_speed_kmh.max(game.vehicle.speed_kmh());
     let slip = game.vehicle.body_slip_deg().abs();
@@ -950,7 +939,7 @@ fn input_and_physics(
 
     // Guardrails.
     let half_w = 0.95;
-    let limit = ROAD_HALF_WIDTH - half_w;
+    let limit = game.stage.road_half_width_m() - half_w;
     if game.vehicle.y.abs() > limit {
         let side = game.vehicle.y.signum();
         let hard = game.vehicle.vy.abs() > 4.5 || game.vehicle.speed() > 38.0 && game.vehicle.heading.sin().abs() > 0.35;
@@ -977,14 +966,11 @@ fn input_and_physics(
         }
     }
 
-    if game.vehicle.x >= ROAD_LENGTH {
-        let stars = if game.rail_touches == 0 && game.elapsed < 80.0 {
-            3
-        } else if game.rail_touches <= 2 {
-            2
-        } else {
-            1
-        };
+    if game.vehicle.x >= game.stage.finish_s() {
+        let stars = game
+            .stage
+            .objective
+            .map_or(1, |objective| objective.stars(game.elapsed, game.rail_touches));
         game.outcome = Outcome::Cleared(stars);
         flow.screen = Screen::Finished;
     }
@@ -1142,7 +1128,7 @@ fn update_hud(
     }
     *accum = 0.0;
     let v = &game.vehicle;
-    let zone = Zone::at(v.x).surface();
+    let zone = game.stage.surface_at(v.x, v.y);
     let gear = match v.selector {
         Selector::Park => "P".to_string(),
         Selector::Neutral => "N".to_string(),
@@ -1165,7 +1151,7 @@ fn update_hud(
                 w[FR].usage * 100.0,
                 w[RL].usage * 100.0,
                 w[RR].usage * 100.0,
-                (ROAD_LENGTH - v.x).max(0.0),
+                (game.stage.finish_s() - v.x).max(0.0),
                 game.elapsed,
                 game.rail_touches,
             ),
@@ -1193,9 +1179,11 @@ fn restart_keys(keys: Res<ButtonInput<KeyCode>>, mut game: ResMut<Game>, mut flo
 
 /// Reset the run and enter the countdown for `stage`.
 fn start_stage(game: &mut Game, flow: &mut Flow, touch: &mut TouchState, stage: usize) {
-    let Some(spec_index) = STAGES[stage].spec_index else { return };
+    if !stage::catalog()[stage].is_playable() {
+        return;
+    }
     let chase = game.chase_cam;
-    *game = Game::new(spec_index);
+    *game = Game::new(stage);
     game.chase_cam = chase;
     flow.stage = stage;
     flow.screen = Screen::Countdown;
@@ -2268,9 +2256,8 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                 ..default()
             })
             .with_children(|row| {
-                const CARD_ART: [&str; 4] = ["stage-sedan", "stage-suv", "stage-bus", "stage-trailer"];
-                for (i, stage) in STAGES.iter().enumerate() {
-                    let unlocked = stage.spec_index.is_some();
+                for (i, stage) in stage::catalog().iter().enumerate() {
+                    let unlocked = stage.is_playable();
                     let border = if unlocked {
                         ACCENT
                     } else {
@@ -2308,7 +2295,7 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                         card.spawn((
                             Node { width: Val::Percent(100.0), height: Val::Px(196.0), ..default() },
                             ImageNode {
-                                image: assets.load(format!("ui/{}.jpg", CARD_ART[i])),
+                                image: assets.load(format!("ui/{}.jpg", stage.card_art)),
                                 image_mode: NodeImageMode::Stretch,
                                 color: if unlocked { Color::WHITE } else { Color::srgb(0.42, 0.45, 0.50) },
                                 ..default()
@@ -2343,9 +2330,9 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                         })
                         .with_children(|body| {
                             if unlocked {
-                                menu_text(body, &bold, stage.title, 27.0, Color::WHITE, Justify::Left);
-                                menu_text(body, &font, stage.vehicle, 20.0, ACCENT, Justify::Left);
-                                menu_text(body, &font, stage.subtitle, 16.0, DIM, Justify::Left);
+                                menu_text(body, &bold, &stage.title, 27.0, Color::WHITE, Justify::Left);
+                                menu_text(body, &font, &stage.vehicle_label, 20.0, ACCENT, Justify::Left);
+                                menu_text(body, &font, &stage.subtitle, 16.0, DIM, Justify::Left);
                                 body.spawn(Node { flex_grow: 1.0, ..default() });
                                 body.spawn(Node {
                                     width: Val::Percent(100.0),
@@ -2374,9 +2361,9 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                                     });
                                 });
                             } else {
-                                menu_text(body, &bold, stage.vehicle, 27.0, Color::srgb(0.78, 0.83, 0.89), Justify::Left);
+                                menu_text(body, &bold, &stage.vehicle_label, 27.0, Color::srgb(0.78, 0.83, 0.89), Justify::Left);
                                 menu_text(body, &font, "준비 중", 19.0, DIM, Justify::Left);
-                                menu_text(body, &font, stage.subtitle, 16.0, Color::srgba(0.62, 0.71, 0.78, 0.75), Justify::Left);
+                                menu_text(body, &font, &stage.subtitle, 16.0, Color::srgba(0.62, 0.71, 0.78, 0.75), Justify::Left);
                             }
                         });
                     });
@@ -2615,8 +2602,8 @@ fn handle_menu_action(action: MenuAction, game: &mut Game, flow: &mut Flow, touc
         MenuAction::ToMenu if matches!(flow.screen, Screen::Paused | Screen::Finished) => {
             flow.screen = Screen::StageSelect;
             touch.paused = false;
-            if let Some(spec) = STAGES[flow.stage].spec_index {
-                *game = Game::new(spec);
+            if stage::catalog()[flow.stage].is_playable() {
+                *game = Game::new(flow.stage);
             }
             game.chase_cam = true;
         }
