@@ -1,4 +1,5 @@
-//! Stage definitions as data (Slice 1 of the stage expansion).
+//! Stage definitions as data (stage expansion Slices 1-3; the
+//! built-in catalog is the 8-stage lineup, all playable).
 //!
 //! Every stage is described by a text definition in [`STAGE_DATA`]:
 //! identity/card fields, vehicle, course centerline shape, surface
@@ -57,7 +58,7 @@ title 블랙아이스 교량
 subtitle 젖은 노면부터 빙판까지
 vehicle sedan_rwd
 vehicle_label 후륜 세단
-card_art stage-sedan
+card_art stage-01-black-ice-bridge
 unlocked true
 steering_lock_deg 540
 start_s 0
@@ -85,50 +86,119 @@ cone 1000 0
 cone 1250 -2
 end
 
-# Slice 2 placeholder courses: each vehicle gets a real, drivable
-# course exercising its physics (SUV downhill curve/banking, bus
-# low-speed pendulum curves on snow, trailer graded curves). The
-# final 8-stage lineup replaces these definitions in the next slice;
-# titles/subtitles/cards are already the shipping ones.
-stage daegwallyeong_downhill
-title 대관령 내리막
-subtitle 빙판 내리막 제동
+# Slice 3: the 8-stage lineup. Every stage is playable (no locks);
+# lengths and 3-star times are tuned per vehicle (bus/trailer get
+# longer, slower courses; the night highway is fast and wet).
+# Stage 2 -- SUV, steep downhill into a decreasing-radius spiral
+# (R260 -> R170 -> R110, all right) on black ice; the packed-snow
+# strip on the outside (driver's left) is the escape line.
+stage icy_downhill_ramp
+title 빙판 내리막 램프
+subtitle 줄어드는 반경, 빙판 제동
 vehicle suv_awd
 vehicle_label SUV
-card_art stage-suv
+card_art stage-02-icy-downhill-ramp
 unlocked true
 steering_lock_deg 576
 start_s 0
 start_lateral 0
 start_heading_deg 0
-start_speed_mps 16
+start_speed_mps 14
 half_width_m 6.5
 approach_m 140
 runout_m 180
-weather time=dusk precipitation=snow precipitation_rate=0.35 fog_density=0.0016 fog_color=0.30,0.30,0.42 clear_color=0.62,0.58,0.68 sun_illuminance=9000 sun_color=1,0.82,0.66 sun_dir=-0.55,0.38,0.45 ambient_color=0.72,0.74,0.88 ambient_brightness=520 skybox_brightness=1800 env_intensity=1200 exposure_ev100=11.4 headlights=true
-objective kind=reach_finish finish_s=1475 star3_time_s=95 star3_max_rail=0 star2_max_rail=2
-course straight length=450 grade_percent=-6 banking_deg=0
-course curve radius=180 angle_deg=35 direction=right grade_percent=-5 banking_deg=-4
-course straight length=380 grade_percent=-3 banking_deg=0
-course curve radius=220 angle_deg=30 direction=left grade_percent=-2 banking_deg=4
-course straight length=420 grade_percent=1 banking_deg=0
-surface packed_snow 0 450
-surface black_ice 450 940
-surface packed_snow 450 940 lat_min=0
-surface wet_asphalt 940 1200
-surface packed_snow 1200 1476
-cone 260 2.5
-cone 700 -3
-cone 1080 2
-cone 1330 -2.5
+weather time=dusk precipitation=snow precipitation_rate=0.35 fog_density=0.0028 fog_color=0.28,0.30,0.42 clear_color=0.58,0.56,0.68 sun_illuminance=8000 sun_color=1,0.82,0.66 sun_dir=-0.55,0.38,0.45 ambient_color=0.70,0.73,0.88 ambient_brightness=500 skybox_brightness=1600 env_intensity=1100 exposure_ev100=11.3 headlights=true
+objective kind=reach_finish finish_s=1116 star3_time_s=92 star3_max_rail=0 star2_max_rail=2
+course straight length=380 grade_percent=-7 banking_deg=0
+course curve radius=260 angle_deg=30 direction=right grade_percent=-6 banking_deg=-3
+course curve radius=170 angle_deg=35 direction=right grade_percent=-6 banking_deg=-4
+course curve radius=110 angle_deg=40 direction=right grade_percent=-5 banking_deg=-5
+course straight length=420 grade_percent=-2 banking_deg=0
+surface packed_snow 0 380
+surface black_ice 380 800
+surface packed_snow 380 697 lat_min=2.5
+surface wet_asphalt 800 1117
+cone 300 2.5
+cone 560 -3
+cone 900 2
 end
 
-stage heavy_snow_city
-title 폭설 시내
-subtitle 버스 펜듈럼 잡기
+# Stage 3 -- sedan, split-mu strips: left wheels dry / right wheels
+# black ice, then the grip flips sides mid-course. The yaw moment
+# under braking is the lesson; a gentle left curve sits in phase 1.
+stage split_surface
+title 스플릿 노면
+subtitle 좌우 그립이 갈리는 길
+vehicle sedan_rwd
+vehicle_label 후륜 세단
+card_art stage-03-split-surface
+unlocked true
+steering_lock_deg 540
+start_s 0
+start_lateral 0
+start_heading_deg 0
+start_speed_mps 18
+half_width_m 6
+approach_m 140
+runout_m 160
+weather time=dawn precipitation=snow precipitation_rate=0.2 fog_density=0.0018 fog_color=0.36,0.38,0.48 clear_color=0.66,0.68,0.76 sun_illuminance=9500 sun_color=1,0.86,0.72 sun_dir=0.58,0.36,-0.42 ambient_color=0.74,0.78,0.90 ambient_brightness=540 skybox_brightness=1900 env_intensity=1250 exposure_ev100=11.5 headlights=true
+objective kind=reach_finish finish_s=954 star3_time_s=62 star3_max_rail=0 star2_max_rail=2
+course straight length=350 grade_percent=0 banking_deg=0
+course curve radius=300 angle_deg=20 direction=left grade_percent=0 banking_deg=3
+course straight length=500 grade_percent=-1 banking_deg=0
+surface dry_asphalt 0 250
+surface black_ice 250 750
+surface dry_asphalt 250 500 lat_min=0
+surface dry_asphalt 500 750 lat_max=0
+surface wet_asphalt 750 955
+cone 180 -2
+cone 620 2.5
+cone 860 -2
+end
+
+# Stage 4 -- SUV, whiteout blizzard in the city: dense bright fog
+# (density 0.010, ~30% transmittance at 100 m), deep snow to slush,
+# a black-ice patch at the second intersection, headlights on.
+stage blizzard_city
+title 눈보라 시내
+subtitle 화이트아웃, 앞이 안 보여요
+vehicle suv_awd
+vehicle_label SUV
+card_art stage-04-blizzard-city
+unlocked true
+steering_lock_deg 576
+start_s 0
+start_lateral 0
+start_heading_deg 0
+start_speed_mps 13
+half_width_m 7
+approach_m 150
+runout_m 170
+weather time=day precipitation=blizzard precipitation_rate=1 fog_density=0.010 fog_color=0.72,0.76,0.84 clear_color=0.80,0.84,0.90 sun_illuminance=6000 sun_color=0.94,0.96,1 sun_dir=0.35,0.62,0.30 ambient_color=0.84,0.88,0.96 ambient_brightness=900 skybox_brightness=900 env_intensity=700 exposure_ev100=11.8 headlights=true
+objective kind=reach_finish finish_s=1119 star3_time_s=98 star3_max_rail=0 star2_max_rail=2
+course straight length=300 grade_percent=0 banking_deg=0
+course curve radius=140 angle_deg=45 direction=left grade_percent=1 banking_deg=2
+course straight length=280 grade_percent=0 banking_deg=0
+course curve radius=140 angle_deg=45 direction=right grade_percent=-1 banking_deg=-2
+course straight length=320 grade_percent=0 banking_deg=0
+surface deep_snow 0 300
+surface packed_snow 300 800
+surface black_ice 640 720
+surface slush 800 1120
+cone 220 3
+cone 560 -3
+cone 940 3
+end
+
+# Stage 5 -- bus pendulum: S-curves on snow in a 12 t bus; catch
+# the rear stepping out without over-correcting. Ice patch on the
+# second curve entry.
+stage bus_pendulum
+title 버스 펜듈럼
+subtitle 흔들리는 차체 잡기
 vehicle bus
 vehicle_label 버스
-card_art stage-bus
+card_art stage-05-bus-pendulum
 unlocked true
 steering_lock_deg 1080
 start_s 0
@@ -138,50 +208,125 @@ start_speed_mps 11
 half_width_m 7
 approach_m 160
 runout_m 180
-weather time=day precipitation=blizzard precipitation_rate=0.8 fog_density=0.004 fog_color=0.62,0.68,0.78 clear_color=0.78,0.83,0.90 sun_illuminance=11000 sun_color=0.95,0.97,1 sun_dir=0.35,0.62,0.30 ambient_color=0.82,0.86,0.95 ambient_brightness=800 skybox_brightness=2200 env_intensity=1300 exposure_ev100=11.6 headlights=true
-objective kind=reach_finish finish_s=1164 star3_time_s=120 star3_max_rail=0 star2_max_rail=2
+weather time=day precipitation=snow precipitation_rate=0.55 fog_density=0.0032 fog_color=0.55,0.61,0.72 clear_color=0.74,0.79,0.87 sun_illuminance=10000 sun_color=0.95,0.97,1 sun_dir=0.35,0.62,0.30 ambient_color=0.80,0.85,0.94 ambient_brightness=760 skybox_brightness=2000 env_intensity=1200 exposure_ev100=11.6 headlights=true
+objective kind=reach_finish finish_s=1195 star3_time_s=118 star3_max_rail=0 star2_max_rail=2
 course straight length=320 grade_percent=1 banking_deg=0
-course curve radius=120 angle_deg=40 direction=left grade_percent=0 banking_deg=2
+course curve radius=150 angle_deg=40 direction=left grade_percent=0 banking_deg=3
 course straight length=300 grade_percent=-1 banking_deg=0
-course curve radius=140 angle_deg=35 direction=right grade_percent=0 banking_deg=-2
-course straight length=375 grade_percent=0 banking_deg=0
+course curve radius=130 angle_deg=40 direction=right grade_percent=0 banking_deg=-3
+course straight length=380 grade_percent=0 banking_deg=0
 surface deep_snow 0 320
-surface packed_snow 320 789
-surface slush 789 1165
+surface packed_snow 320 820
+surface black_ice 725 815
+surface slush 820 1196
 cone 200 -3
-cone 560 3
-cone 950 -3
+cone 580 3
+cone 980 -3
 end
 
-stage hangyeryeong_final
-title 한계령 파이널
-subtitle 트레일러 잭나이프 주의
+# Stage 6 -- sedan mountain hairpins: two banked switchbacks
+# (R75 left 110 deg, R65 right 115 deg) on packed snow, black ice
+# on the second hairpin entry, wet run to the finish.
+stage mountain_hairpins
+title 산길 헤어핀
+subtitle 뱅킹 타고 돌아나가기
+vehicle sedan_rwd
+vehicle_label 후륜 세단
+card_art stage-06-mountain-hairpins
+unlocked true
+steering_lock_deg 540
+start_s 0
+start_lateral 0
+start_heading_deg 0
+start_speed_mps 15
+half_width_m 6
+approach_m 140
+runout_m 170
+weather time=dawn precipitation=snow precipitation_rate=0.3 fog_density=0.0024 fog_color=0.40,0.40,0.50 clear_color=0.68,0.66,0.74 sun_illuminance=7500 sun_color=1,0.80,0.62 sun_dir=0.62,0.30,-0.40 ambient_color=0.74,0.76,0.90 ambient_brightness=500 skybox_brightness=1600 env_intensity=1150 exposure_ev100=11.3 headlights=true
+objective kind=reach_finish finish_s=1174 star3_time_s=96 star3_max_rail=0 star2_max_rail=2
+course straight length=300 grade_percent=4 banking_deg=0
+course curve radius=75 angle_deg=110 direction=left grade_percent=3 banking_deg=6
+course straight length=260 grade_percent=2 banking_deg=0
+course curve radius=65 angle_deg=115 direction=right grade_percent=2 banking_deg=-6
+course straight length=340 grade_percent=-2 banking_deg=0
+surface packed_snow 0 300
+surface slush 300 444
+surface packed_snow 444 704
+surface black_ice 704 790
+surface packed_snow 790 900
+surface wet_asphalt 900 1175
+cone 240 2
+cone 580 -2.5
+cone 980 2
+end
+
+# Stage 7 -- trailer jackknife watch: long downhill with graded
+# curves and black-ice patches exactly on both curve entries;
+# brake early and straight, or the trailer comes around.
+stage trailer_jackknife
+title 트레일러 잭나이프 주의
+subtitle 내리막 빙판, 제동은 직선에서
 vehicle trailer
 vehicle_label 트레일러
-card_art stage-trailer
+card_art stage-07-trailer-jackknife
 unlocked true
 steering_lock_deg 900
 start_s 0
 start_lateral 0
 start_heading_deg 0
-start_speed_mps 14
+start_speed_mps 13
 half_width_m 7
 approach_m 180
 runout_m 220
-weather time=dawn precipitation=snow precipitation_rate=0.25 fog_density=0.0022 fog_color=0.42,0.40,0.50 clear_color=0.70,0.66,0.72 sun_illuminance=7000 sun_color=1,0.78,0.60 sun_dir=0.62,0.30,-0.40 ambient_color=0.74,0.76,0.90 ambient_brightness=480 skybox_brightness=1500 env_intensity=1100 exposure_ev100=11.2 headlights=true
-objective kind=reach_finish finish_s=1728 star3_time_s=140 star3_max_rail=0 star2_max_rail=2
-course straight length=520 grade_percent=-4 banking_deg=0
-course curve radius=200 angle_deg=32 direction=left grade_percent=-6 banking_deg=5
-course straight length=460 grade_percent=-7 banking_deg=0
-course curve radius=170 angle_deg=38 direction=right grade_percent=-5 banking_deg=-5
-course straight length=524 grade_percent=-2 banking_deg=0
-surface packed_snow 0 520
-surface black_ice 520 1092
-surface packed_snow 1092 1729
-surface wet_asphalt 1092 1729 lat_max=-1.5
+weather time=dusk precipitation=snow precipitation_rate=0.35 fog_density=0.0026 fog_color=0.34,0.34,0.46 clear_color=0.62,0.58,0.70 sun_illuminance=7000 sun_color=1,0.80,0.62 sun_dir=-0.52,0.34,0.48 ambient_color=0.72,0.74,0.88 ambient_brightness=480 skybox_brightness=1500 env_intensity=1100 exposure_ev100=11.2 headlights=true
+objective kind=reach_finish finish_s=1599 star3_time_s=138 star3_max_rail=0 star2_max_rail=2
+course straight length=480 grade_percent=-5 banking_deg=0
+course curve radius=210 angle_deg=30 direction=left grade_percent=-6 banking_deg=5
+course straight length=420 grade_percent=-7 banking_deg=0
+course curve radius=180 angle_deg=35 direction=right grade_percent=-5 banking_deg=-5
+course straight length=480 grade_percent=-2 banking_deg=0
+surface packed_snow 0 480
+surface black_ice 480 590
+surface packed_snow 590 1010
+surface black_ice 1010 1120
+surface packed_snow 1120 1600
+surface wet_asphalt 1120 1600 lat_max=-2
 cone 340 3
-cone 860 -3.5
-cone 1400 3
+cone 820 -3.5
+cone 1380 3
+end
+
+# Stage 8 -- sedan night wet highway: long fast straights and
+# gentle curves on wet asphalt (mu 0.62, standing-water section
+# mu 0.45), rain, night lighting and headlights.
+stage night_wet_highway
+title 야간 빗길 고속도로
+subtitle 젖은 노면, 헤드라이트 켜고
+vehicle sedan_rwd
+vehicle_label 후륜 세단
+card_art stage-08-night-wet-highway
+unlocked true
+steering_lock_deg 540
+start_s 0
+start_lateral 0
+start_heading_deg 0
+start_speed_mps 24
+half_width_m 7.5
+approach_m 180
+runout_m 220
+weather time=night precipitation=rain precipitation_rate=0.75 fog_density=0.0024 fog_color=0.03,0.05,0.09 clear_color=0.015,0.03,0.06 sun_illuminance=350 sun_color=0.65,0.75,1 sun_dir=-0.40,0.80,0.30 ambient_color=0.35,0.45,0.65 ambient_brightness=110 skybox_brightness=160 env_intensity=220 exposure_ev100=9.2 headlights=true
+objective kind=reach_finish finish_s=1924 star3_time_s=96 star3_max_rail=0 star2_max_rail=2
+course straight length=600 grade_percent=0 banking_deg=0
+course curve radius=450 angle_deg=18 direction=right grade_percent=-1 banking_deg=-2
+course straight length=550 grade_percent=0 banking_deg=0
+course curve radius=380 angle_deg=20 direction=left grade_percent=1 banking_deg=2
+course straight length=500 grade_percent=0 banking_deg=0
+surface wet_asphalt 0 900
+surface wet_asphalt 900 1250 mu=0.45
+surface wet_asphalt 1250 1925
+cone 500 3
+cone 1050 -3
+cone 1600 3
 end
 "#;
 
@@ -1589,34 +1734,117 @@ mod tests {
     }
 
     #[test]
-    fn builtin_catalog_keeps_current_lineup() {
+    fn builtin_catalog_is_the_eight_stage_lineup() {
         let stages = catalog();
-        assert_eq!(stages.len(), 4);
+        assert_eq!(stages.len(), 8);
         let titles: Vec<&str> = stages.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(
             titles,
-            ["블랙아이스 교량", "대관령 내리막", "폭설 시내", "한계령 파이널"]
+            [
+                "블랙아이스 교량",
+                "빙판 내리막 램프",
+                "스플릿 노면",
+                "눈보라 시내",
+                "버스 펜듈럼",
+                "산길 헤어핀",
+                "트레일러 잭나이프 주의",
+                "야간 빗길 고속도로",
+            ]
         );
-        let labels: Vec<&str> =
-            stages.iter().map(|s| s.vehicle_label.as_str()).collect();
-        assert_eq!(labels, ["후륜 세단", "SUV", "버스", "트레일러"]);
+        let vehicles: Vec<VehicleKind> = stages.iter().map(|s| s.vehicle).collect();
+        assert_eq!(
+            vehicles,
+            [
+                VehicleKind::SedanRwd,
+                VehicleKind::SuvAwd,
+                VehicleKind::SedanRwd,
+                VehicleKind::SuvAwd,
+                VehicleKind::Bus,
+                VehicleKind::SedanRwd,
+                VehicleKind::Trailer,
+                VehicleKind::SedanRwd,
+            ]
+        );
+        // Per-stage card art, all distinct.
         let art: Vec<&str> = stages.iter().map(|s| s.card_art.as_str()).collect();
-        assert_eq!(art, ["stage-sedan", "stage-suv", "stage-bus", "stage-trailer"]);
+        let unique: std::collections::HashSet<&&str> = art.iter().collect();
+        assert_eq!(unique.len(), 8, "card art must be per-stage: {art:?}");
         let locks: Vec<f32> =
             stages.iter().map(|s| s.steering_wheel_lock_deg).collect();
-        assert_eq!(locks, [540.0, 576.0, 1080.0, 900.0]);
-        // Slice 2: every vehicle/course is playable.
-        let playable: Vec<bool> = stages.iter().map(StageDef::is_playable).collect();
-        assert_eq!(playable, [true, true, true, true]);
-        // Placeholder courses really use slope/banking/curves.
-        for stage in &stages[1..] {
-            let course = stage.course.as_ref().unwrap();
-            assert!(course.segments.iter().any(|seg| seg.grade_percent != 0.0
-                || seg.banking_deg != 0.0
-                || seg.curvature() != 0.0), "{}", stage.id);
-            assert!(stage.finish_s() <= course.length_m());
+        assert_eq!(locks, [540.0, 576.0, 540.0, 576.0, 1080.0, 540.0, 900.0, 540.0]);
+        // No locks: every stage is playable, with a sane length and a
+        // 3-star time that asks for a brisk but reachable average
+        // speed for its vehicle/surface (8..=22 m/s).
+        for stage in stages {
+            assert!(stage.is_playable(), "{} must be playable", stage.id);
+            assert!(stage.unlocked, "{}", stage.id);
+            let length = stage.course_length_m();
+            assert!((900.0..=2000.0).contains(&length), "{} length {length}", stage.id);
+            assert!(stage.finish_s() <= length && stage.finish_s() > length - 2.0,
+                    "{} finish {} vs length {length}", stage.id, stage.finish_s());
+            let star3 = stage.objective.unwrap().star3;
+            let avg = length / star3.max_time_s.expect("star3 time");
+            assert!((8.0..=22.0).contains(&avg), "{} star3 avg {avg} m/s", stage.id);
+            assert_eq!(star3.max_rail_touches, Some(0), "{}", stage.id);
         }
         assert_eq!(initial_stage().id, "black_ice_bridge");
+
+        // Stage 2: downhill + strictly decreasing curve radius on ice.
+        let ramp = &stages[1];
+        let radii: Vec<f32> = ramp.course.as_ref().unwrap().segments.iter()
+            .filter_map(|seg| match seg.shape {
+                CourseShape::Curve { radius_m, .. } => Some(radius_m),
+                _ => None,
+            }).collect();
+        assert_eq!(radii, [260.0, 170.0, 110.0]);
+        assert!(ramp.course.as_ref().unwrap().segments.iter()
+            .all(|seg| seg.grade_percent < 0.0));
+        assert_eq!(ramp.surface_at(500.0, -3.0).mu, SurfaceKind::BlackIce.mu());
+
+        // Stage 3: split-mu flips sides mid-course.
+        let split = &stages[2];
+        assert_eq!(split.surface_at(400.0, 2.0).mu, SurfaceKind::DryAsphalt.mu());
+        assert_eq!(split.surface_at(400.0, -2.0).mu, SurfaceKind::BlackIce.mu());
+        assert_eq!(split.surface_at(650.0, 2.0).mu, SurfaceKind::BlackIce.mu());
+        assert_eq!(split.surface_at(650.0, -2.0).mu, SurfaceKind::DryAsphalt.mu());
+
+        // Stage 4: whiteout fog + blizzard + headlights.
+        let blizzard = &stages[3];
+        assert_eq!(blizzard.weather.precipitation, Precipitation::Blizzard);
+        assert!(blizzard.weather.fog_density >= 0.008, "whiteout fog");
+        assert!(blizzard.weather.headlights);
+
+        // Stage 5: bus on snow curves.
+        let bus = &stages[4];
+        assert!(bus.course.as_ref().unwrap().segments.iter()
+            .filter(|seg| seg.curvature() != 0.0).count() >= 2);
+        assert_eq!(bus.surface_at(500.0, 0.0).mu, SurfaceKind::PackedSnow.mu());
+
+        // Stage 6: real hairpins (angle >= 100 deg) with banking.
+        let hairpin = &stages[5];
+        let hairpins: Vec<&CourseSegment> = hairpin.course.as_ref().unwrap()
+            .segments.iter()
+            .filter(|seg| matches!(seg.shape,
+                CourseShape::Curve { angle_deg, .. } if angle_deg >= 100.0))
+            .collect();
+        assert_eq!(hairpins.len(), 2);
+        assert!(hairpins.iter().all(|seg| seg.banking_deg.abs() >= 5.0));
+
+        // Stage 7: trailer downhill with ice patches on the curves.
+        let trailer = &stages[6];
+        assert!(trailer.course.as_ref().unwrap().segments.iter()
+            .filter(|seg| seg.grade_percent <= -5.0).count() >= 3);
+        assert_eq!(trailer.surface_at(530.0, 0.0).mu, SurfaceKind::BlackIce.mu());
+        assert_eq!(trailer.surface_at(1060.0, 0.0).mu, SurfaceKind::BlackIce.mu());
+
+        // Stage 8: night + rain + wet mu + headlights, dim sun.
+        let night = &stages[7];
+        assert_eq!(night.weather.time_of_day, TimeOfDay::Night);
+        assert_eq!(night.weather.precipitation, Precipitation::Rain);
+        assert!(night.weather.headlights);
+        assert!(night.weather.sun_illuminance < 1000.0);
+        assert_eq!(night.surface_at(300.0, 0.0).mu, SurfaceKind::WetAsphalt.mu());
+        assert_eq!(night.surface_at(1000.0, 0.0).mu, 0.45);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use bevy::camera::{Exposure, Hdr};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::light::{
     CascadeShadowConfigBuilder, DirectionalLightShadowMap, EnvironmentMapLight, ShadowFilteringMethod,
-    Skybox,
+    Skybox, SpotLight,
 };
 use bevy::input::touch::Touches;
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
@@ -49,9 +49,10 @@ const MOBILE_FPS_MENU: f32 = 30.0;
 /// Render-scale levels for the dynamic thermal scaler (index = level).
 const MOBILE_RENDER_SCALES: [f32; 3] = [0.75, 0.65, 0.55];
 /// Responsive UI design frame (v0.2.3). Every menu/HUD node is authored
-/// in fixed design pixels that fit a 1280x720 frame (stage-select card
-/// row 4*262+3*18=1102 wide, ~602 tall with header/footer; result panel
-/// 472 wide, ~572 tall; pause/loading/countdown smaller). Bevy's
+/// in fixed design pixels that fit a 1280x720 frame (stage-select
+/// 4x2 card grid 4*284+3*16=1184 wide, ~673 tall with header/footer;
+/// result panel 472 wide, ~572 tall; pause/loading/countdown smaller).
+/// Bevy's
 /// `UiScale` is set to `min(window_w/1280, window_h/720)` so the design
 /// space the UI lays out in (`window / ui_scale`) is always at least
 /// 1280x720 -- wider on 19.5:9/21:9 phones, taller on 4:3 tablets --
@@ -150,6 +151,11 @@ struct FramePacer {
 struct Flow {
     screen: Screen,
     stage: usize,
+    /// Stage highlighted on the select grid (arrow keys move it
+    /// without rebuilding the scene; Enter/tap starts it).
+    selected: usize,
+    /// Best stars earned per stage this session (card display).
+    best_stars: Vec<u8>,
     countdown: f32,
     load_step: u8,
     load_frames: u32,
@@ -165,6 +171,8 @@ impl Default for Flow {
         Self {
             screen: Screen::Loading,
             stage: 0,
+            selected: 0,
+            best_stars: vec![0; stage::catalog().len()],
             countdown: 0.0,
             load_step: 0,
             load_frames: 0,
@@ -806,14 +814,49 @@ fn spawn_car_and_lights(
                             CarBody,
                         ));
                     } else {
-                        vehicle_visual::spawn_vehicle_body(tilt, meshes, materials, kind);
+                        vehicle_visual::spawn_vehicle_body(
+                            tilt,
+                            meshes,
+                            materials,
+                            kind,
+                            game.stage.weather.headlights,
+                        );
+                    }
+                    // Headlight beam for stages whose weather runs
+                    // headlights (night/blizzard/dusk): one shadowless
+                    // spotlight at the front clip, aimed down the road.
+                    // Lamp-lens emissive is handled per vehicle (GLB
+                    // material restyle / procedural palette).
+                    if game.stage.weather.headlights {
+                        let pos = vehicle_visual::headlight_pose(kind);
+                        tilt.spawn((
+                            SpotLight {
+                                color: Color::srgb(0.92, 0.96, 1.0),
+                                intensity: 260_000.0,
+                                range: 95.0,
+                                inner_angle: 0.30,
+                                outer_angle: 0.62,
+                                shadow_maps_enabled: false,
+                                ..default()
+                            },
+                            Transform::from_translation(pos).looking_at(
+                                pos + Vec3::new(40.0, -3.2, 0.0),
+                                Vec3::Y,
+                            ),
+                        ));
                     }
                 });
         });
 
     vehicle_visual::spawn_cabin(commands, root, meshes, materials, kind);
     if kind == stage::VehicleKind::Trailer {
-        vehicle_visual::spawn_trailer(commands, root, meshes, materials);
+        vehicle_visual::spawn_trailer(
+            commands,
+            root,
+            meshes,
+            materials,
+            game.stage.weather.headlights,
+        );
     }
 
     // Sun aligned with the HDRI sun; direction/intensity/colour are
@@ -975,6 +1018,19 @@ fn style_car_materials(
             material.clearcoat = if MOBILE { 0.0 } else { 1.0 };
             material.clearcoat_perceptual_roughness = 0.03;
             material.emissive = LinearRgba::BLACK;
+        } else if emissive.blue > 0.9
+            && (0.6..0.85).contains(&emissive.green)
+            && (0.4..0.65).contains(&emissive.red)
+        {
+            // Headlight lens (GLB emissive 0.54/0.74/1.0): bright
+            // when the stage weather runs headlights, dim glass in
+            // daylight. The beam itself is the spotlight spawned in
+            // spawn_car_and_lights.
+            material.emissive = if game.stage.weather.headlights {
+                LinearRgba::rgb(1_600.0, 1_750.0, 2_000.0)
+            } else {
+                LinearRgba::rgb(4.0, 5.0, 7.0)
+            };
         } else if emissive.red > 0.9 && (0.2..0.35).contains(&emissive.green) && emissive.blue < 0.05 {
             // Dashboard / instrument cluster: charcoal, leather roughness,
             // brighter emissive so the instruments read under ACES.
@@ -1131,6 +1187,10 @@ fn input_and_physics(
             .objective
             .map_or(1, |objective| objective.stars(game.elapsed, game.rail_touches));
         game.outcome = Outcome::Cleared(stars);
+        let stage_index = flow.stage;
+        if let Some(best) = flow.best_stars.get_mut(stage_index) {
+            *best = (*best).max(stars);
+        }
         flow.screen = Screen::Finished;
     }
 }
@@ -2184,6 +2244,15 @@ struct ResultStar(usize);
 #[derive(Component)]
 struct LoadingBar;
 
+/// One stage-select card (catalog index); border/glow/background
+/// follow the selection in `sync_menu_ui`.
+#[derive(Component)]
+struct StageCard(usize);
+
+/// Earned-stars text on a stage-select card (catalog index).
+#[derive(Component)]
+struct StageCardStars(usize);
+
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     Stage(usize),
@@ -2333,64 +2402,11 @@ fn action_button(
         });
 }
 
-/// Padlock drawn from UI shapes (the subset font has no lock glyph):
-/// an outlined shackle arc over a rounded body with a keyhole dot.
-fn lock_glyph(parent: &mut ChildSpawnerCommands) {
-    parent
-        .spawn(Node {
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            ..default()
-        })
-        .with_children(|lock| {
-            // Shackle: top/left/right borders of a rounded-top node.
-            lock.spawn((
-                Node {
-                    width: Val::Px(34.0),
-                    height: Val::Px(30.0),
-                    border: UiRect { left: Val::Px(7.0), right: Val::Px(7.0), top: Val::Px(7.0), bottom: Val::Px(0.0) },
-                    border_radius: BorderRadius {
-                        top_left: CornerRadius::circular(Val::Px(17.0)),
-                        top_right: CornerRadius::circular(Val::Px(17.0)),
-                        bottom_left: CornerRadius::circular(Val::Px(0.0)),
-                        bottom_right: CornerRadius::circular(Val::Px(0.0)),
-                    },
-                    ..default()
-                },
-                BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.92)),
-            ));
-            // Body with keyhole.
-            lock.spawn((
-                Node {
-                    width: Val::Px(52.0),
-                    height: Val::Px(40.0),
-                    margin: UiRect::top(Val::Px(-4.0)),
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(9.0))),
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.92)),
-                BoxShadow::new(Color::srgba(0.0, 0.0, 0.0, 0.45), Val::Px(0.0), Val::Px(4.0), Val::Px(0.0), Val::Px(12.0)),
-            ))
-            .with_children(|body| {
-                body.spawn((
-                    Node {
-                        width: Val::Px(11.0),
-                        height: Val::Px(11.0),
-                        border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(6.0))),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgb(0.10, 0.14, 0.20)),
-                ));
-            });
-        });
-}
-
-/// Stage-select card size in design px (4 across + 3 gaps + root
-/// padding must fit UI_REF_W; header + card + footer must fit UI_REF_H).
-const STAGE_CARD_W: f32 = 262.0;
-const STAGE_CARD_H: f32 = 378.0;
+/// Stage-select card size in design px: the 4x2 grid
+/// (4 across + 3 gaps + root padding) must fit UI_REF_W and
+/// header + heading + 2 card rows + footer must fit UI_REF_H.
+const STAGE_CARD_W: f32 = 284.0;
+const STAGE_CARD_H: f32 = 248.0;
 /// Result panel width in design px (height is content-sized, ~572).
 const RESULT_PANEL_W: f32 = 472.0;
 /// Pause panel width in design px.
@@ -2444,10 +2460,32 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
             ));
         });
 
-    // Stage select (concept 02): wordmark top-left, heading, four glass
-    // cards with vehicle artwork; locked stages dimmed with a padlock.
+    // Stage select: wordmark + heading, then the 8-stage lineup as a
+    // 4x2 grid of glass cards (per-stage artwork, title, vehicle,
+    // subtitle, length/3-star target, earned stars). All stages are
+    // playable; the selected card (arrow keys / last played) carries
+    // the accent border + glow, synced in sync_menu_ui. The grid is
+    // sized in design px to fit the 1280x720 reference frame, so
+    // UiScale keeps every card on screen at any aspect ratio.
     commands
-        .spawn(overlay_root(MenuLayer::StageSelect, 0.0, JustifyContent::FlexStart))
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::FlexStart,
+                row_gap: Val::Px(10.0),
+                padding: UiRect::axes(Val::Px(32.0), Val::Px(14.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.015, 0.03, 0.06, 0.0)),
+            GlobalZIndex(30),
+            MenuLayer::StageSelect,
+        ))
         .with_children(|root| {
             menu_background(root, assets, "menu-bg", 0.42);
             root.spawn(Node {
@@ -2458,140 +2496,174 @@ fn spawn_menu_ui(commands: &mut Commands, assets: &AssetServer) {
                 ..default()
             })
             .with_children(|header| {
-                logo(header, &bold, 42.0);
+                logo(header, &bold, 36.0);
                 menu_text(header, &font, concat!("v", env!("CARGO_PKG_VERSION")), 16.0, DIM, Justify::Right);
             });
             root.spawn(Node {
                 width: Val::Percent(100.0),
                 flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
                 ..default()
             })
             .with_children(|heading| {
-                menu_text(heading, &bold, "스테이지 선택", 44.0, Color::WHITE, Justify::Left);
+                menu_text(heading, &bold, "스테이지 선택", 36.0, Color::WHITE, Justify::Left);
+                menu_text(heading, &font, "8개 스테이지 · 전부 플레이 가능", 15.0, DIM, Justify::Right);
             });
             root.spawn(Node {
                 flex_grow: 1.0,
-                flex_direction: FlexDirection::Row,
-                column_gap: Val::Px(18.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(14.0),
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::Center,
                 ..default()
             })
-            .with_children(|row| {
-                for (i, stage) in stage::catalog().iter().enumerate() {
-                    let unlocked = stage.is_playable();
-                    let border = if unlocked {
-                        ACCENT
-                    } else {
-                        Color::srgba(1.0, 1.0, 1.0, 0.16)
-                    };
-                    let shadow = if unlocked {
-                        BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.55), Val::Px(0.0), Val::Px(0.0), Val::Px(2.0), Val::Px(26.0))
-                    } else {
-                        BoxShadow::new(Color::srgba(0.0, 0.0, 0.0, 0.45), Val::Px(0.0), Val::Px(8.0), Val::Px(0.0), Val::Px(20.0))
-                    };
-                    row.spawn((
-                        Node {
-                            width: Val::Px(STAGE_CARD_W),
-                            height: Val::Px(STAGE_CARD_H),
-                            flex_direction: FlexDirection::Column,
-                            border: UiRect::all(Val::Px(if unlocked { 2.0 } else { 1.0 })),
-                            border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(20.0))),
-                            overflow: Overflow::clip(),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.05, 0.09, 0.15, 0.90)),
-                        BorderColor::all(border),
-                        shadow,
-                        MenuButton(MenuAction::Stage(i)),
-                    ))
-                    .observe(move |_: On<bevy::picking::events::PointerClick>,
-                                   mut game: ResMut<Game>,
-                                   mut flow: ResMut<Flow>,
-                                   mut touch: ResMut<TouchState>| {
-                        handle_menu_action(MenuAction::Stage(i), &mut game, &mut flow, &mut touch);
+            .with_children(|grid| {
+                for row_start in (0..stage::catalog().len()).step_by(4) {
+                    grid.spawn(Node {
+                        flex_direction: FlexDirection::Row,
+                        column_gap: Val::Px(16.0),
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        ..default()
                     })
-                    .with_children(|card| {
-                        // Vehicle artwork; locked cards are dimmed and
-                        // carry a padlock over the image.
-                        card.spawn((
-                            Node { width: Val::Percent(100.0), height: Val::Px(196.0), ..default() },
-                            ImageNode {
-                                image: assets.load(format!("ui/{}.jpg", stage.card_art)),
-                                image_mode: NodeImageMode::Stretch,
-                                color: if unlocked { Color::WHITE } else { Color::srgb(0.42, 0.45, 0.50) },
-                                ..default()
-                            },
-                            bevy::picking::Pickable::IGNORE,
-                        ));
-                        if !unlocked {
-                            card.spawn((
+                    .with_children(|row| {
+                        for i in row_start..(row_start + 4).min(stage::catalog().len()) {
+                            let stage = &stage::catalog()[i];
+                            let selected = i == 0;
+                            row.spawn((
                                 Node {
-                                    position_type: PositionType::Absolute,
-                                    left: Val::Px(0.0),
-                                    top: Val::Px(0.0),
-                                    width: Val::Percent(100.0),
-                                    height: Val::Px(196.0),
-                                    align_items: AlignItems::Center,
-                                    justify_content: JustifyContent::Center,
+                                    width: Val::Px(STAGE_CARD_W),
+                                    height: Val::Px(STAGE_CARD_H),
+                                    flex_direction: FlexDirection::Column,
+                                    border: UiRect::all(Val::Px(2.0)),
+                                    border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(18.0))),
+                                    overflow: Overflow::clip(),
                                     ..default()
                                 },
-                                BackgroundColor(Color::srgba(0.04, 0.06, 0.09, 0.30)),
-                                bevy::picking::Pickable::IGNORE,
+                                BackgroundColor(Color::srgba(0.05, 0.09, 0.15, 0.90)),
+                                BorderColor::all(if selected {
+                                    ACCENT
+                                } else {
+                                    Color::srgba(1.0, 1.0, 1.0, 0.18)
+                                }),
+                                if selected {
+                                    BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.55), Val::Px(0.0), Val::Px(0.0), Val::Px(2.0), Val::Px(24.0))
+                                } else {
+                                    BoxShadow::new(Color::srgba(0.0, 0.0, 0.0, 0.45), Val::Px(0.0), Val::Px(6.0), Val::Px(0.0), Val::Px(16.0))
+                                },
+                                MenuButton(MenuAction::Stage(i)),
+                                StageCard(i),
                             ))
-                            .with_children(|overlay| {
-                                lock_glyph(overlay);
-                            });
-                        }
-                        card.spawn(Node {
-                            flex_grow: 1.0,
-                            flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(6.0),
-                            padding: UiRect::all(Val::Px(18.0)),
-                            ..default()
-                        })
-                        .with_children(|body| {
-                            if unlocked {
-                                menu_text(body, &bold, &stage.title, 27.0, Color::WHITE, Justify::Left);
-                                menu_text(body, &font, &stage.vehicle_label, 20.0, ACCENT, Justify::Left);
-                                menu_text(body, &font, &stage.subtitle, 16.0, DIM, Justify::Left);
-                                body.spawn(Node { flex_grow: 1.0, ..default() });
-                                body.spawn(Node {
-                                    width: Val::Percent(100.0),
-                                    flex_direction: FlexDirection::Row,
-                                    align_items: AlignItems::Center,
-                                    justify_content: JustifyContent::SpaceBetween,
+                            .observe(move |_: On<bevy::picking::events::PointerClick>,
+                                           mut game: ResMut<Game>,
+                                           mut flow: ResMut<Flow>,
+                                           mut touch: ResMut<TouchState>| {
+                                handle_menu_action(MenuAction::Stage(i), &mut game, &mut flow, &mut touch);
+                            })
+                            .with_children(|card| {
+                                // Per-stage artwork (no baked text; the
+                                // Korean labels below are real UI text).
+                                card.spawn((
+                                    Node { width: Val::Percent(100.0), height: Val::Px(124.0), ..default() },
+                                    ImageNode {
+                                        image: assets.load(format!("ui/{}.jpg", stage.card_art)),
+                                        image_mode: NodeImageMode::Stretch,
+                                        ..default()
+                                    },
+                                    bevy::picking::Pickable::IGNORE,
+                                ));
+                                // Stage number badge over the artwork.
+                                card.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        left: Val::Px(10.0),
+                                        top: Val::Px(10.0),
+                                        padding: UiRect::axes(Val::Px(9.0), Val::Px(3.0)),
+                                        border: UiRect::all(Val::Px(1.0)),
+                                        border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(11.0))),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgba(0.02, 0.05, 0.09, 0.72)),
+                                    BorderColor::all(Color::srgba(0.22, 0.741, 0.973, 0.65)),
+                                    bevy::picking::Pickable::IGNORE,
+                                ))
+                                .with_children(|badge| {
+                                    menu_text(badge, &bold, &format!("{:02}", i + 1), 15.0, ACCENT, Justify::Center);
+                                });
+                                card.spawn(Node {
+                                    flex_grow: 1.0,
+                                    flex_direction: FlexDirection::Column,
+                                    row_gap: Val::Px(4.0),
+                                    padding: UiRect::axes(Val::Px(14.0), Val::Px(10.0)),
                                     ..default()
                                 })
-                                .with_children(|bottom| {
-                                    menu_text(bottom, &bold, "★★★", 25.0, GOLD, Justify::Left);
-                                    // Play affordance: glowing accent disc.
-                                    bottom.spawn((
-                                        Node {
-                                            width: Val::Px(48.0),
-                                            height: Val::Px(48.0),
-                                            align_items: AlignItems::Center,
-                                            justify_content: JustifyContent::Center,
-                                            border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(24.0))),
-                                            ..default()
-                                        },
-                                        BackgroundColor(ACCENT),
-                                        BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.65), Val::Px(0.0), Val::Px(0.0), Val::Px(1.0), Val::Px(16.0)),
-                                    ))
-                                    .with_children(|play| {
-                                        menu_text(play, &bold, "▶", 20.0, Color::WHITE, Justify::Center);
+                                .with_children(|body| {
+                                    menu_text(body, &bold, &stage.title, 21.0, Color::WHITE, Justify::Left);
+                                    body.spawn(Node {
+                                        width: Val::Percent(100.0),
+                                        flex_direction: FlexDirection::Row,
+                                        align_items: AlignItems::Center,
+                                        justify_content: JustifyContent::SpaceBetween,
+                                        ..default()
+                                    })
+                                    .with_children(|line| {
+                                        menu_text(line, &font, &stage.vehicle_label, 15.0, ACCENT, Justify::Left);
+                                        // Earned stars, filled in by
+                                        // sync_menu_ui from Flow::best_stars.
+                                        line.spawn((
+                                            Text::new("☆☆☆"),
+                                            TextFont { font: bold.clone().into(), font_size: bevy::text::FontSize::Px(19.0), ..default() },
+                                            TextColor(Color::srgba(0.45, 0.52, 0.62, 0.55)),
+                                            TextLayout { justify: Justify::Right, ..default() },
+                                            TextShadow { offset: Vec2::new(0.0, 2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.45) },
+                                            StageCardStars(i),
+                                        ));
                                     });
+                                    menu_text(body, &font, &stage.subtitle, 14.0, DIM, Justify::Left);
+                                    let star3_s = stage
+                                        .objective
+                                        .and_then(|objective| objective.star3.max_time_s)
+                                        .unwrap_or(0.0);
+                                    menu_text(
+                                        body,
+                                        &font,
+                                        &format!(
+                                            "{:.1}km · ★★★ {:.0}초 이내",
+                                            stage.course_length_m() / 1000.0,
+                                            star3_s
+                                        ),
+                                        13.0,
+                                        Color::srgb(0.52, 0.62, 0.72),
+                                        Justify::Left,
+                                    );
                                 });
-                            } else {
-                                menu_text(body, &bold, &stage.vehicle_label, 27.0, Color::srgb(0.78, 0.83, 0.89), Justify::Left);
-                                menu_text(body, &font, "준비 중", 19.0, DIM, Justify::Left);
-                                menu_text(body, &font, &stage.subtitle, 16.0, Color::srgba(0.62, 0.71, 0.78, 0.75), Justify::Left);
-                            }
-                        });
+                                // Play affordance: glowing accent disc.
+                                card.spawn((
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        right: Val::Px(12.0),
+                                        bottom: Val::Px(12.0),
+                                        width: Val::Px(38.0),
+                                        height: Val::Px(38.0),
+                                        align_items: AlignItems::Center,
+                                        justify_content: JustifyContent::Center,
+                                        border_radius: BorderRadius::all(CornerRadius::circular(Val::Px(19.0))),
+                                        ..default()
+                                    },
+                                    BackgroundColor(ACCENT),
+                                    BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.65), Val::Px(0.0), Val::Px(0.0), Val::Px(1.0), Val::Px(14.0)),
+                                    bevy::picking::Pickable::IGNORE,
+                                ))
+                                .with_children(|play| {
+                                    menu_text(play, &bold, "▶", 16.0, Color::WHITE, Justify::Center);
+                                });
+                            });
+                        }
                     });
                 }
             });
-            menu_text(root, &font, "터치 또는 Enter로 시작 · 조향 휠은 실제 차량 각도까지 돌아갑니다", 16.0, Color::srgb(0.82, 0.88, 0.94), Justify::Center);
+            menu_text(root, &font, "터치 또는 Enter로 시작 · 방향키로 선택 · 조향 휠은 실제 차량 각도까지 돌아갑니다", 15.0, Color::srgb(0.82, 0.88, 0.94), Justify::Center);
         });
 
     // Pause panel (concept 06): glass card over the dimmed game.
@@ -2823,6 +2895,7 @@ fn handle_menu_action(action: MenuAction, game: &mut Game, flow: &mut Flow, touc
         }
         MenuAction::ToMenu if matches!(flow.screen, Screen::Paused | Screen::Finished) => {
             flow.screen = Screen::StageSelect;
+            flow.selected = flow.stage;
             touch.paused = false;
             if stage::catalog()[flow.stage].is_playable() {
                 *game = Game::new(flow.stage);
@@ -2848,13 +2921,32 @@ fn menu_input(
                 (KeyCode::Digit2, 1),
                 (KeyCode::Digit3, 2),
                 (KeyCode::Digit4, 3),
+                (KeyCode::Digit5, 4),
+                (KeyCode::Digit6, 5),
+                (KeyCode::Digit7, 6),
+                (KeyCode::Digit8, 7),
             ] {
                 if keys.just_pressed(key) && stage < stage::catalog().len() {
                     start_stage(&mut game, &mut flow, &mut touch, stage);
                 }
             }
+            // Arrow keys move the highlighted card on the 4x2 grid
+            // (selection only; the scene rebuilds on start).
+            let last = stage::catalog().len().saturating_sub(1);
+            if keys.just_pressed(KeyCode::ArrowRight) {
+                flow.selected = (flow.selected + 1).min(last);
+            }
+            if keys.just_pressed(KeyCode::ArrowLeft) {
+                flow.selected = flow.selected.saturating_sub(1);
+            }
+            if keys.just_pressed(KeyCode::ArrowDown) {
+                flow.selected = (flow.selected + 4).min(last);
+            }
+            if keys.just_pressed(KeyCode::ArrowUp) {
+                flow.selected = flow.selected.saturating_sub(4);
+            }
             if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
-                let stage = flow.stage;
+                let stage = flow.selected;
                 start_stage(&mut game, &mut flow, &mut touch, stage);
             }
         }
@@ -2874,6 +2966,10 @@ fn menu_input(
                 (KeyCode::Digit2, 1),
                 (KeyCode::Digit3, 2),
                 (KeyCode::Digit4, 3),
+                (KeyCode::Digit5, 4),
+                (KeyCode::Digit6, 5),
+                (KeyCode::Digit7, 6),
+                (KeyCode::Digit8, 7),
             ] {
                 if keys.just_pressed(key) && stage < stage::catalog().len() {
                     start_stage(&mut game, &mut flow, &mut touch, stage);
@@ -2886,6 +2982,7 @@ fn menu_input(
                 start_stage(&mut game, &mut flow, &mut touch, stage);
             } else if keys.just_pressed(KeyCode::Escape) {
                 flow.screen = Screen::StageSelect;
+                flow.selected = flow.stage;
                 game.chase_cam = true;
             }
         }
@@ -2898,8 +2995,17 @@ fn sync_menu_ui(
     game: Res<Game>,
     time: Res<Time>,
     mut layers: Query<(&MenuLayer, &mut Visibility)>,
-    mut labels: Query<(&MenuLabel, &mut Text)>,
-    mut stars: Query<(&ResultStar, &mut TextColor)>,
+    mut texts: ParamSet<(
+        Query<(&MenuLabel, &mut Text)>,
+        Query<(&ResultStar, &mut TextColor)>,
+        Query<(&StageCardStars, &mut Text, &mut TextColor)>,
+    )>,
+    mut cards: Query<(
+        &StageCard,
+        &mut BorderColor,
+        &mut BoxShadow,
+        &mut BackgroundColor,
+    )>,
     mut bar: Query<&mut Node, With<LoadingBar>>,
 ) {
     for (layer, mut vis) in &mut layers {
@@ -2929,7 +3035,7 @@ fn sync_menu_ui(
         Outcome::Cleared(stars) => stars as usize,
         _ => 0,
     };
-    for (star, mut color) in &mut stars {
+    for (star, mut color) in &mut texts.p1() {
         let wanted = if star.0 < earned {
             GOLD
         } else {
@@ -2939,7 +3045,7 @@ fn sync_menu_ui(
             color.0 = wanted;
         }
     }
-    for (label, mut text) in &mut labels {
+    for (label, mut text) in &mut texts.p0() {
         let msg = match label {
             MenuLabel::LoadingStatus => match flow.load_step {
                 0 => "로딩 중… 도로를 깔고 있어요".to_string(),
@@ -2965,6 +3071,52 @@ fn sync_menu_ui(
         };
         if **text != msg {
             **text = msg;
+        }
+    }
+    // Stage-select cards: selected highlight + earned stars. Writes
+    // only on change so steady-state frames do not relayout the UI.
+    for (card, mut border, mut shadow, mut background) in &mut cards {
+        let selected = card.0 == flow.selected;
+        let wanted_border = BorderColor::all(if selected {
+            ACCENT
+        } else {
+            Color::srgba(1.0, 1.0, 1.0, 0.18)
+        });
+        if *border != wanted_border {
+            *border = wanted_border;
+        }
+        let wanted_shadow = if selected {
+            BoxShadow::new(Color::srgba(0.22, 0.741, 0.973, 0.55), Val::Px(0.0), Val::Px(0.0), Val::Px(2.0), Val::Px(24.0))
+        } else {
+            BoxShadow::new(Color::srgba(0.0, 0.0, 0.0, 0.45), Val::Px(0.0), Val::Px(6.0), Val::Px(0.0), Val::Px(16.0))
+        };
+        if *shadow != wanted_shadow {
+            *shadow = wanted_shadow;
+        }
+        let wanted_background = BackgroundColor(if selected {
+            Color::srgba(0.07, 0.14, 0.22, 0.94)
+        } else {
+            Color::srgba(0.05, 0.09, 0.15, 0.90)
+        });
+        if *background != wanted_background {
+            *background = wanted_background;
+        }
+    }
+    for (card_stars, mut text, mut color) in &mut texts.p2() {
+        let earned = flow.best_stars.get(card_stars.0).copied().unwrap_or(0) as usize;
+        let wanted: String = (0..3)
+            .map(|i| if i < earned { '★' } else { '☆' })
+            .collect();
+        if **text != wanted {
+            **text = wanted;
+        }
+        let wanted_color = if earned > 0 {
+            GOLD
+        } else {
+            Color::srgba(0.45, 0.52, 0.62, 0.55)
+        };
+        if color.0 != wanted_color {
+            color.0 = wanted_color;
         }
     }
 }
@@ -3079,12 +3231,15 @@ mod responsive_ui_tests {
             let d = design_size(w, h);
             assert!(d.x >= UI_REF_W - 0.5 && d.y >= UI_REF_H - 0.5, "{w}x{h} -> {d:?}");
             // Menu extents fit the reference frame, hence every window.
-            assert!(4.0 * STAGE_CARD_W + 3.0 * 18.0 + 2.0 * 40.0 <= UI_REF_W);
+            // Stage-select 4x2 grid: 4 cards + 3 column gaps + root
+            // padding fit the reference width...
+            assert!(4.0 * STAGE_CARD_W + 3.0 * 16.0 + 2.0 * 32.0 <= UI_REF_W);
             assert!(RESULT_PANEL_W + 2.0 * 40.0 <= UI_REF_W);
             assert!(PAUSE_PANEL_W + 2.0 * 40.0 <= UI_REF_W);
-            // Stage select vertical stack: root padding 48 + header ~50
-            // + heading ~53 + card + footer ~19 + 3 row gaps of 18.
-            assert!(48.0 + 50.0 + 53.0 + STAGE_CARD_H + 19.0 + 54.0 <= UI_REF_H);
+            // ...and root padding 28 + header ~42 + heading ~44 +
+            // 2 card rows + 14 grid gap + footer ~19 + 4 row gaps
+            // of 10 fit the reference height.
+            assert!(28.0 + 42.0 + 44.0 + 2.0 * STAGE_CARD_H + 14.0 + 19.0 + 40.0 <= UI_REF_H);
         }
     }
 

@@ -68,6 +68,18 @@ pub fn body_half_width(kind: VehicleKind) -> f32 {
     }
 }
 
+/// Headlight beam origin in car space per vehicle (front clip
+/// centre, lamp height); the spotlight itself is spawned by main.
+pub fn headlight_pose(kind: VehicleKind) -> Vec3 {
+    match kind {
+        VehicleKind::SedanRwd => Vec3::new(2.30, 0.80, 0.0),
+        VehicleKind::SuvAwd => Vec3::new(2.46, 0.92, 0.0),
+        VehicleKind::VanFwd => Vec3::new(2.50, 1.00, 0.0),
+        VehicleKind::Bus => Vec3::new(5.74, 1.22, 0.0),
+        VehicleKind::Trailer => Vec3::new(3.58, 1.30, 0.0),
+    }
+}
+
 struct Palette {
     paint: Handle<StandardMaterial>,
     paint2: Handle<StandardMaterial>,
@@ -82,7 +94,25 @@ struct Palette {
     white: Handle<StandardMaterial>,
 }
 
-fn palette(materials: &mut Assets<StandardMaterial>, paint: Color, paint2: Color) -> Palette {
+fn palette(
+    materials: &mut Assets<StandardMaterial>,
+    paint: Color,
+    paint2: Color,
+    headlights: bool,
+) -> Palette {
+    // Lamp emissive follows the stage weather: bright lenses when
+    // the stage runs headlights (night/blizzard/dusk), dim glass
+    // in daylight stages.
+    let headlight_emissive = if headlights {
+        LinearRgba::rgb(900.0, 950.0, 1050.0)
+    } else {
+        LinearRgba::rgb(6.0, 7.0, 8.0)
+    };
+    let taillight_emissive = if headlights {
+        LinearRgba::rgb(700.0, 30.0, 25.0)
+    } else {
+        LinearRgba::rgb(60.0, 4.0, 3.0)
+    };
     let mut mat = |base: Color, roughness: f32, metallic: f32, emissive: LinearRgba| {
         materials.add(StandardMaterial {
             base_color: base,
@@ -104,13 +134,13 @@ fn palette(materials: &mut Assets<StandardMaterial>, paint: Color, paint2: Color
             Color::srgb(0.95, 0.97, 1.0),
             0.18,
             0.1,
-            LinearRgba::rgb(900.0, 950.0, 1050.0),
+            headlight_emissive,
         ),
         taillight: mat(
             Color::srgb(0.55, 0.03, 0.03),
             0.25,
             0.1,
-            LinearRgba::rgb(700.0, 30.0, 25.0),
+            taillight_emissive,
         ),
         amber: mat(
             Color::srgb(0.95, 0.55, 0.08),
@@ -249,11 +279,12 @@ pub fn spawn_vehicle_body(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     kind: VehicleKind,
+    headlights: bool,
 ) {
     match kind {
-        VehicleKind::SuvAwd => spawn_suv(parent, meshes, materials),
-        VehicleKind::Bus => spawn_bus(parent, meshes, materials),
-        VehicleKind::Trailer => spawn_tractor(parent, meshes, materials),
+        VehicleKind::SuvAwd => spawn_suv(parent, meshes, materials, headlights),
+        VehicleKind::Bus => spawn_bus(parent, meshes, materials, headlights),
+        VehicleKind::Trailer => spawn_tractor(parent, meshes, materials, headlights),
         VehicleKind::SedanRwd | VehicleKind::VanFwd => {}
     }
 }
@@ -262,12 +293,14 @@ fn spawn_suv(
     parent: &mut ChildSpawnerCommands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    headlights: bool,
 ) {
     // Deep blue metallic SUV, 4.85 m long, high glasshouse.
     let pal = palette(
         materials,
         Color::srgb(0.030, 0.075, 0.20),
         Color::srgb(0.05, 0.05, 0.06),
+        headlights,
     );
     // Lower body + shoulder.
     bx(parent, meshes, Vec3::new(4.70, 0.66, 1.92), Vec3::new(0.0, 0.62, 0.0), pal.paint.clone());
@@ -326,6 +359,7 @@ fn spawn_bus(
     parent: &mut ChildSpawnerCommands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    headlights: bool,
 ) {
     // White/teal city bus, 11 m, flat front, window band, destination
     // sign. CG at origin: nose x=5.68, tail x=-5.32, roof y=3.12.
@@ -333,6 +367,7 @@ fn spawn_bus(
         materials,
         Color::srgb(0.88, 0.90, 0.92),
         Color::srgb(0.02, 0.42, 0.50),
+        headlights,
     );
     bx_ext(parent, meshes, Vec3::new(11.0, 2.30, 2.50), Vec3::new(0.18, 1.78, 0.0), pal.paint.clone());
     bx_ext(parent, meshes, Vec3::new(11.0, 0.55, 2.52), Vec3::new(0.18, 0.72, 0.0), pal.paint2.clone());
@@ -384,6 +419,7 @@ fn spawn_tractor(
     parent: &mut ChildSpawnerCommands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    headlights: bool,
 ) {
     // Cab-over tractor: nose x=3.62, cab back x=0.85, fifth wheel at
     // hitch x=-1.2. Red cab, grey chassis, aluminium tanks.
@@ -391,6 +427,7 @@ fn spawn_tractor(
         materials,
         Color::srgb(0.52, 0.045, 0.05),
         Color::srgb(0.16, 0.17, 0.19),
+        headlights,
     );
     // Chassis rails + rear deck.
     for side in [-1.0f32, 1.0] {
@@ -463,11 +500,13 @@ pub fn spawn_trailer(
     scene_root: Entity,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    headlights: bool,
 ) {
     let pal = palette(
         materials,
         Color::srgb(0.90, 0.91, 0.93),
         Color::srgb(0.02, 0.30, 0.62),
+        headlights,
     );
     commands
         .spawn((ChildOf(scene_root), TrailerRoot, Transform::default(), Visibility::default()))
