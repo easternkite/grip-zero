@@ -68,7 +68,7 @@ start_speed_mps 18
 half_width_m 6
 approach_m 140
 runout_m 160
-weather time=day precipitation=none fog_density=0.00075 fog_color=0.20,0.26,0.36 clear_color=0.55,0.65,0.78 sun_illuminance=18000 sun_color=1,0.96,0.88 sun_dir=0.5283,0.7420,0.4128 ambient_color=0.75,0.82,0.95 ambient_brightness=650 skybox_brightness=3000 env_intensity=1700 exposure_ev100=12 headlights=false
+weather time=day precipitation=none fog_density=0.00075 fog_color=0.242,0.350,0.525 clear_color=0.55,0.65,0.78 sun_illuminance=27900 sun_color=1,0.96,0.88 sun_dir=0.5283,0.7420,0.4128 ambient_color=0.75,0.82,0.95 ambient_brightness=358 skybox_brightness=2550 env_intensity=1054 exposure_ev100=11.65 headlights=false
 objective kind=reach_finish finish_s=1400 star3_time_s=80 star3_max_rail=0 star2_max_rail=2
 course straight length=1400 grade_percent=0 banking_deg=0
 surface wet_asphalt 0 250
@@ -107,7 +107,7 @@ start_speed_mps 14
 half_width_m 6.5
 approach_m 140
 runout_m 180
-weather time=dusk precipitation=snow precipitation_rate=0.35 fog_density=0.0028 fog_color=0.28,0.30,0.42 clear_color=0.58,0.56,0.68 sun_illuminance=8000 sun_color=1,0.82,0.66 sun_dir=-0.55,0.38,0.45 ambient_color=0.70,0.73,0.88 ambient_brightness=500 skybox_brightness=1600 env_intensity=1100 exposure_ev100=11.3 headlights=true
+weather time=dusk precipitation=snow precipitation_rate=0.35 fog_density=0.0028 fog_color=0.272,0.252,0.386 clear_color=0.58,0.56,0.68 sun_illuminance=12400 sun_color=1,0.82,0.66 sun_dir=-0.55,0.38,0.45 ambient_color=0.70,0.73,0.88 ambient_brightness=275 skybox_brightness=1360 env_intensity=682 exposure_ev100=10.95 headlights=true
 objective kind=reach_finish finish_s=1116 star3_time_s=92 star3_max_rail=0 star2_max_rail=2
 course straight length=380 grade_percent=-7 banking_deg=0
 course curve radius=260 angle_deg=30 direction=right grade_percent=-6 banking_deg=-3
@@ -141,7 +141,7 @@ start_speed_mps 18
 half_width_m 6
 approach_m 140
 runout_m 160
-weather time=dawn precipitation=snow precipitation_rate=0.2 fog_density=0.0018 fog_color=0.36,0.38,0.48 clear_color=0.66,0.68,0.76 sun_illuminance=9500 sun_color=1,0.86,0.72 sun_dir=0.58,0.36,-0.42 ambient_color=0.74,0.78,0.90 ambient_brightness=540 skybox_brightness=1900 env_intensity=1250 exposure_ev100=11.5 headlights=true
+weather time=dawn precipitation=snow precipitation_rate=0.2 fog_density=0.0018 fog_color=0.362,0.386,0.495 clear_color=0.66,0.68,0.76 sun_illuminance=14725 sun_color=1,0.86,0.72 sun_dir=0.58,0.36,-0.42 ambient_color=0.74,0.78,0.90 ambient_brightness=297 skybox_brightness=1615 env_intensity=775 exposure_ev100=11.15 headlights=true
 objective kind=reach_finish finish_s=954 star3_time_s=62 star3_max_rail=0 star2_max_rail=2
 course straight length=350 grade_percent=0 banking_deg=0
 course curve radius=300 angle_deg=20 direction=left grade_percent=0 banking_deg=3
@@ -174,7 +174,7 @@ start_speed_mps 13
 half_width_m 7
 approach_m 150
 runout_m 170
-weather time=day precipitation=blizzard precipitation_rate=1 fog_density=0.010 fog_color=0.72,0.76,0.84 clear_color=0.80,0.84,0.90 sun_illuminance=6000 sun_color=0.94,0.96,1 sun_dir=0.35,0.62,0.30 ambient_color=0.84,0.88,0.96 ambient_brightness=900 skybox_brightness=900 env_intensity=700 exposure_ev100=11.8 headlights=true
+weather time=day precipitation=blizzard precipitation_rate=1 fog_density=0.010 fog_color=0.556,0.620,0.724 clear_color=0.80,0.84,0.90 sun_illuminance=9300 sun_color=0.94,0.96,1 sun_dir=0.35,0.62,0.30 ambient_color=0.84,0.88,0.96 ambient_brightness=495 skybox_brightness=765 env_intensity=434 exposure_ev100=11.45 headlights=true
 objective kind=reach_finish finish_s=1119 star3_time_s=98 star3_max_rail=0 star2_max_rail=2
 course straight length=300 grade_percent=0 banking_deg=0
 course curve radius=140 angle_deg=45 direction=left grade_percent=1 banking_deg=2
@@ -208,7 +208,7 @@ start_speed_mps 11
 half_width_m 7
 approach_m 160
 runout_m 180
-weather time=day precipitation=snow precipitation_rate=0.55 fog_density=0.0032 fog_color=0.55,0.61,0.72 clear_color=0.74,0.79,0.87 sun_illuminance=10000 sun_color=0.95,0.97,1 sun_dir=0.35,0.62,0.30 ambient_color=0.80,0.85,0.94 ambient_brightness=760 skybox_brightness=2000 env_intensity=1200 exposure_ev100=11.6 headlights=true
+weather time=day precipitation=snow precipitation_rate=0.55 fog_density=0.0032 fog_color=0.467,0.540,0.671 clear_color=0.74,0.79,0.87 sun_illuminance=15500 sun_color=0.95,0.97,1 sun_dir=0.35,0.62,0.30 ambient_color=0.80,0.85,0.94 ambient_brightness=418 skybox_brightness=1700 env_intensity=744 exposure_ev100=11.25 headlights=true
 objective kind=reach_finish finish_s=1195 star3_time_s=118 star3_max_rail=0 star2_max_rail=2
 course straight length=320 grade_percent=1 banking_deg=0
 course curve radius=150 angle_deg=40 direction=left grade_percent=0 banking_deg=3
@@ -242,7 +242,7 @@ start_speed_mps 15
 half_width_m 6
 approach_m 140
 runout_m 170
-weather time=dawn precipitation=snow precipitation_rate=0.3 fog_density=0.0024 fog_color=0.40,0.40,0.50 clear_color=0.68,0.66,0.74 sun_illuminance=7500 sun_color=1,0.80,0.62 sun_dir=0.62,0.30,-0.40 ambient_color=0.74,0.76,0.90 ambient_brightness=500 skybox_brightness=1600 env_intensity=1150 exposure_ev100=11.3 headlights=true
+weather time=dawn precipitation=snow precipitation_rate=0.3 fog_density=0.0024 fog_color=0.386,0.362,0.467 clear_color=0.68,0.66,0.74 sun_illuminance=11625 sun_color=1,0.80,0.62 sun_dir=0.62,0.30,-0.40 ambient_color=0.74,0.76,0.90 ambient_brightness=275 skybox_brightness=1360 env_intensity=713 exposure_ev100=10.95 headlights=true
 objective kind=reach_finish finish_s=1174 star3_time_s=96 star3_max_rail=0 star2_max_rail=2
 course straight length=300 grade_percent=4 banking_deg=0
 course curve radius=75 angle_deg=110 direction=left grade_percent=3 banking_deg=6
@@ -278,7 +278,7 @@ start_speed_mps 13
 half_width_m 7
 approach_m 180
 runout_m 220
-weather time=dusk precipitation=snow precipitation_rate=0.35 fog_density=0.0026 fog_color=0.34,0.34,0.46 clear_color=0.62,0.58,0.70 sun_illuminance=7000 sun_color=1,0.80,0.62 sun_dir=-0.52,0.34,0.48 ambient_color=0.72,0.74,0.88 ambient_brightness=480 skybox_brightness=1500 env_intensity=1100 exposure_ev100=11.2 headlights=true
+weather time=dusk precipitation=snow precipitation_rate=0.35 fog_density=0.0026 fog_color=0.315,0.272,0.412 clear_color=0.62,0.58,0.70 sun_illuminance=10850 sun_color=1,0.80,0.62 sun_dir=-0.52,0.34,0.48 ambient_color=0.72,0.74,0.88 ambient_brightness=264 skybox_brightness=1275 env_intensity=682 exposure_ev100=10.85 headlights=true
 objective kind=reach_finish finish_s=1599 star3_time_s=138 star3_max_rail=0 star2_max_rail=2
 course straight length=480 grade_percent=-5 banking_deg=0
 course curve radius=210 angle_deg=30 direction=left grade_percent=-6 banking_deg=5
@@ -314,7 +314,7 @@ start_speed_mps 24
 half_width_m 7.5
 approach_m 180
 runout_m 220
-weather time=night precipitation=rain precipitation_rate=0.75 fog_density=0.0024 fog_color=0.03,0.05,0.09 clear_color=0.015,0.03,0.06 sun_illuminance=350 sun_color=0.65,0.75,1 sun_dir=-0.40,0.80,0.30 ambient_color=0.35,0.45,0.65 ambient_brightness=110 skybox_brightness=160 env_intensity=220 exposure_ev100=9.2 headlights=true
+weather time=night precipitation=rain precipitation_rate=0.75 fog_density=0.0024 fog_color=0.001,0.002,0.005 clear_color=0.015,0.03,0.06 sun_illuminance=542 sun_color=0.65,0.75,1 sun_dir=-0.40,0.80,0.30 ambient_color=0.35,0.45,0.65 ambient_brightness=60.5 skybox_brightness=136 env_intensity=136 exposure_ev100=8.85 headlights=true
 objective kind=reach_finish finish_s=1924 star3_time_s=96 star3_max_rail=0 star2_max_rail=2
 course straight length=600 grade_percent=0 banking_deg=0
 course curve radius=450 angle_deg=18 direction=right grade_percent=-1 banking_deg=-2
@@ -757,16 +757,16 @@ impl Default for WeatherDef {
             precipitation: Precipitation::None,
             precipitation_rate: 0.0,
             fog_density: 0.00075,
-            fog_color_linear: [0.20, 0.26, 0.36],
+            fog_color_linear: [0.242, 0.350, 0.525],
             clear_color_srgb: [0.55, 0.65, 0.78],
-            sun_illuminance: 18_000.0,
+            sun_illuminance: 27_900.0,
             sun_color_srgb: [1.0, 0.96, 0.88],
             sun_direction: [0.5283, 0.7420, 0.4128],
             ambient_color_srgb: [0.75, 0.82, 0.95],
-            ambient_brightness: 650.0,
-            skybox_brightness: 3_000.0,
-            env_intensity: 1_700.0,
-            exposure_ev100: 12.0,
+            ambient_brightness: 358.0,
+            skybox_brightness: 2_550.0,
+            env_intensity: 1_054.0,
+            exposure_ev100: 11.65,
             headlights: false,
         }
     }

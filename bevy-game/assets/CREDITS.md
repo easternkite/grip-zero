@@ -10,3 +10,5 @@
   License 1.1), glyphs limited to the menu strings + ASCII.
 - audio: no audio files; engine/SFX/BGM are original runtime synthesis
   (src/audio.rs), see assets/audio/LICENSE.md.
+- textures/leather_diff.jpg, leather_nor_gl.jpg, leather_rough.jpg — derived from Poly Haven "Fabric Leather 01" (https://polyhaven.com/a/fabric_leather_01), CC0; 1K maps cropped (seam removed), diffuse desaturated/darkened, resized to 512px for the mobile budget. Used for cabin leather (dash, doors, seats, wheel rim).
+- Interior model search (v0.3.3): no suitable license-clean detailed car-interior model was found — Kenney Car Kit / Quaternius cars are CC0 but low-poly exterior-only with no cabin; Sketchfab CC0 concept cars (Unity Fan) are 290k-480k triangles (over the mobile thermal budget) with concept exteriors. The sedan keeps the CC0 CarConcept GLB interior shell; other cabins remain procedural, now dressed with the CC0 leather PBR above.

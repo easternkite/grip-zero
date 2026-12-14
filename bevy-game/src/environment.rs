@@ -798,16 +798,18 @@ impl EnvironmentBuilder {
         // --- Guardrails: two W-beam bands + posts, both sides ---
         let rail_mat = materials.add(StandardMaterial {
             base_color: Color::srgb(0.52, 0.55, 0.60),
-            metallic: 0.9,
-            perceptual_roughness: 0.46,
+            metallic: 0.55,
+            perceptual_roughness: 0.5,
+            reflectance: 0.4,
             double_sided: true,
             cull_mode: None,
             ..default()
         });
         let rail_dark_mat = materials.add(StandardMaterial {
             base_color: Color::srgb(0.42, 0.45, 0.50),
-            metallic: 0.85,
-            perceptual_roughness: 0.45,
+            metallic: 0.5,
+            perceptual_roughness: 0.52,
+            reflectance: 0.4,
             double_sided: true,
             cull_mode: None,
             ..default()
@@ -826,8 +828,9 @@ impl EnvironmentBuilder {
         let post_mesh = meshes.add(Cuboid::new(0.16, 1.05, 0.16));
         let post_mat = materials.add(StandardMaterial {
             base_color: Color::srgb(0.36, 0.38, 0.42),
-            metallic: 0.8,
-            perceptual_roughness: 0.5,
+            metallic: 0.5,
+            perceptual_roughness: 0.55,
+            reflectance: 0.4,
             ..default()
         });
         let mut s = s_min;
@@ -845,7 +848,7 @@ impl EnvironmentBuilder {
         let reflector_mesh = meshes.add(Cuboid::new(0.06, 0.16, 0.22));
         let reflector_mat = materials.add(StandardMaterial {
             base_color: Color::srgb(0.9, 0.12, 0.1),
-            emissive: LinearRgba::rgb(26.0, 3.0, 2.0),
+            emissive: LinearRgba::rgb(12.0, 1.5, 1.0),
             ..default()
         });
         let mut s = s_min + 12.0;
@@ -946,7 +949,7 @@ impl EnvironmentBuilder {
             meshes.add(pine_mesh(303, 8)),
         ];
         let pine_mat = materials.add(StandardMaterial {
-            base_color: Color::linear_rgb(1.55, 1.55, 1.55),
+            base_color: Color::linear_rgb(1.02, 1.02, 1.02),
             perceptual_roughness: 0.92,
             ..default()
         });
@@ -1052,12 +1055,13 @@ impl EnvironmentBuilder {
             let mut variants = Vec::new();
             for (rx, ry) in [(1.0_f32, 1.0_f32), (1.0, 1.0), (1.0, 2.0), (1.0, 2.0), (1.0, 3.0)] {
                 variants.push(materials.add(StandardMaterial {
-                    base_color: Color::linear_rgb(1.9, 1.9, 1.95),
+                    base_color: Color::linear_rgb(1.12, 1.12, 1.16),
                     base_color_texture: Some(tiled(assets, leak(format!("textures/env/{name}.png")), true)),
                     emissive_texture: Some(tiled(assets, leak(format!("textures/env/{name}_e.png")), true)),
-                    emissive: LinearRgba::rgb(30.0, 25.0, 17.0),
-                    perceptual_roughness: 0.42,
-                    metallic: 0.08,
+                    emissive: LinearRgba::rgb(9.0, 7.5, 5.0),
+                    perceptual_roughness: 0.58,
+                    metallic: 0.0,
+                    reflectance: 0.25,
                     uv_transform: bevy::math::Affine2::from_scale(Vec2::new(rx, ry)),
                     ..default()
                 }));
@@ -1164,7 +1168,7 @@ impl EnvironmentBuilder {
                 base_color_texture: Some(assets.load(leak(format!("textures/env/{name}.png")))),
                 emissive_texture: Some(assets.load(leak(format!("textures/env/{name}.png")))),
                 // Retroreflective sheeting: readable even in shade.
-                emissive: LinearRgba::rgb(12.0, 12.0, 12.0),
+                emissive: LinearRgba::rgb(7.0, 7.0, 7.0),
                 perceptual_roughness: 0.35,
                 ..default()
             })
@@ -1233,8 +1237,9 @@ impl EnvironmentBuilder {
         let gantry_mat = sign_mat(materials, "sign_gantry");
         let truss_mat = materials.add(StandardMaterial {
             base_color: Color::srgb(0.40, 0.43, 0.47),
-            metallic: 0.85,
-            perceptual_roughness: 0.4,
+            metallic: 0.55,
+            perceptual_roughness: 0.48,
+            reflectance: 0.4,
             ..default()
         });
         for s in [330.0, 880.0].into_iter().filter(|s| (s_min..=s_max).contains(s)) {

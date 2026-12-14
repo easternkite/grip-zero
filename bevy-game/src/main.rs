@@ -785,7 +785,7 @@ fn scene_build_step(
         }
         6 => {
             if let Some(root) = root {
-                spawn_cabin_and_trailer(root, &mut commands, &mut meshes, &mut materials, &game);
+                spawn_cabin_and_trailer(root, &mut commands, &assets, &mut meshes, &mut materials, &game);
             }
         }
         7 => {
@@ -980,12 +980,13 @@ fn spawn_cones_gate_and_body(
 fn spawn_cabin_and_trailer(
     root: Entity,
     commands: &mut Commands,
+    assets: &AssetServer,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     game: &Game,
 ) {
     let kind = game.stage.vehicle;
-    vehicle_visual::spawn_cabin(commands, root, meshes, materials, kind);
+    vehicle_visual::spawn_cabin(commands, root, assets, meshes, materials, kind);
     if kind == stage::VehicleKind::Trailer {
         vehicle_visual::spawn_trailer(
             commands,
@@ -1039,7 +1040,7 @@ fn upgrade_camera(commands: &mut Commands, assets: &AssetServer, camera: Entity,
     entity.insert((
         Hdr,
         Exposure { ev100: weather.exposure_ev100 },
-        Tonemapping::AcesFitted,
+        Tonemapping::AgX,
         if LOW_POWER { ShadowFilteringMethod::Hardware2x2 } else { ShadowFilteringMethod::Gaussian },
         Skybox {
             image: Some(sky_specular.clone()),
@@ -1066,9 +1067,9 @@ fn upgrade_camera(commands: &mut Commands, assets: &AssetServer, camera: Entity,
         entity.insert(bevy::anti_alias::fxaa::Fxaa::default());
     } else {
         entity.insert(Bloom {
-            intensity: 0.08,
+            intensity: 0.05,
             low_frequency_boost: 0.1,
-            prefilter: BloomPrefilter { threshold: 1.0, threshold_softness: 0.3 },
+            prefilter: BloomPrefilter { threshold: 1.2, threshold_softness: 0.3 },
             composite_mode: BloomCompositeMode::Additive,
             ..Bloom::NATURAL
         });
