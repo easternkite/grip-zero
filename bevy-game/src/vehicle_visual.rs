@@ -40,16 +40,75 @@ pub struct VisualWheel {
 #[derive(Component)]
 pub struct TrailerRoot;
 
-/// Driver eye point in car space per vehicle.
+/// Driver eye point in car space per vehicle. v0.3.2: raised
+/// 0.04-0.05 m on every vehicle as part of the cockpit reframing
+/// (see `cockpit_layout`): the wheel rim used to sit at eye level
+/// and block the road vanishing area.
 pub fn eye_point(kind: VehicleKind) -> Vec3 {
     match kind {
-        VehicleKind::SedanRwd => Vec3::new(0.18, 1.04, 0.0),
-        VehicleKind::SuvAwd => Vec3::new(0.28, 1.34, -0.40),
-        VehicleKind::VanFwd => Vec3::new(0.60, 1.45, -0.42),
+        VehicleKind::SedanRwd => Vec3::new(0.18, 1.08, 0.0),
+        VehicleKind::SuvAwd => Vec3::new(0.28, 1.38, -0.40),
+        VehicleKind::VanFwd => Vec3::new(0.60, 1.49, -0.42),
         // Bus/truck drivers sit high and far forward, ahead of / over
         // the front axle.
-        VehicleKind::Bus => Vec3::new(4.55, 2.08, -0.62),
-        VehicleKind::Trailer => Vec3::new(2.52, 2.02, -0.55),
+        VehicleKind::Bus => Vec3::new(4.55, 2.13, -0.62),
+        VehicleKind::Trailer => Vec3::new(2.52, 2.07, -0.55),
+    }
+}
+
+/// Cockpit wheel / cluster placement per vehicle (car space), plus
+/// cluster width and dial maxima:
+/// `(wheel_pos, cluster_pos, cluster_w, speed_max_kmh, rpm_max)`.
+///
+/// v0.3.2 reframing against the reference cockpit art: before, the
+/// wheel centre was only 0.17-0.21 m below the eye and 0.50-0.58 m
+/// ahead, so the top of the rim sat at (bus: above) eye level and
+/// covered the road ahead, with the cluster hidden behind the hub.
+/// The wheel now sits 0.10-0.14 m further forward, 0.07-0.13 m
+/// lower (relative to the raised eye) and slightly smaller
+/// (`wheel_style` radii), putting the rim top ~10-11 degrees below
+/// the eye line on every vehicle -- below the vanishing area, with
+/// the cluster readable over / through the upper rim like the
+/// reference. The touch steering wheel is unchanged.
+pub fn cockpit_layout(kind: VehicleKind) -> (Vec3, Vec3, f32, f32, f32) {
+    let eye = eye_point(kind);
+    let driver_z = eye.z;
+    match kind {
+        VehicleKind::SedanRwd => (
+            Vec3::new(eye.x + 0.60, eye.y - 0.285, driver_z),
+            Vec3::new(eye.x + 0.82, eye.y - 0.135, driver_z),
+            0.44,
+            260.0,
+            7_000.0,
+        ),
+        VehicleKind::SuvAwd => (
+            Vec3::new(eye.x + 0.62, eye.y - 0.31, driver_z),
+            Vec3::new(0.98, 1.16, driver_z),
+            0.42,
+            240.0,
+            6_800.0,
+        ),
+        VehicleKind::VanFwd => (
+            Vec3::new(eye.x + 0.64, eye.y - 0.32, driver_z),
+            Vec3::new(1.27, 1.25, driver_z),
+            0.42,
+            200.0,
+            5_200.0,
+        ),
+        VehicleKind::Bus => (
+            Vec3::new(eye.x + 0.72, eye.y - 0.345, driver_z),
+            Vec3::new(5.38, eye.y - 0.26, driver_z),
+            0.48,
+            140.0,
+            2_600.0,
+        ),
+        VehicleKind::Trailer => (
+            Vec3::new(eye.x + 0.66, eye.y - 0.34, driver_z),
+            Vec3::new(3.24, eye.y - 0.24, driver_z),
+            0.46,
+            140.0,
+            2_500.0,
+        ),
     }
 }
 
@@ -747,10 +806,22 @@ struct WheelStyle {
     tilt: f32,
 }
 
+/// Cockpit wheel rim radius per vehicle (for framing tests).
+#[allow(dead_code)]
+pub fn cockpit_wheel_radius(kind: VehicleKind) -> f32 {
+    wheel_style(kind).radius
+}
+
+/// Column tilt per vehicle (for framing tests).
+#[allow(dead_code)]
+pub fn cockpit_wheel_tilt(kind: VehicleKind) -> f32 {
+    wheel_style(kind).tilt
+}
+
 fn wheel_style(kind: VehicleKind) -> WheelStyle {
     match kind {
         VehicleKind::SedanRwd => WheelStyle {
-            radius: 0.185,
+            radius: 0.170,
             rim_tube: 0.0215,
             flat_bottom: 0.76,
             spokes: 3,
@@ -761,7 +832,7 @@ fn wheel_style(kind: VehicleKind) -> WheelStyle {
             tilt: -0.30,
         },
         VehicleKind::SuvAwd => WheelStyle {
-            radius: 0.205,
+            radius: 0.190,
             rim_tube: 0.026,
             flat_bottom: 0.88,
             spokes: 3,
@@ -772,7 +843,7 @@ fn wheel_style(kind: VehicleKind) -> WheelStyle {
             tilt: -0.34,
         },
         VehicleKind::VanFwd => WheelStyle {
-            radius: 0.210,
+            radius: 0.195,
             rim_tube: 0.024,
             flat_bottom: 0.92,
             spokes: 3,
@@ -783,7 +854,7 @@ fn wheel_style(kind: VehicleKind) -> WheelStyle {
             tilt: -0.38,
         },
         VehicleKind::Bus => WheelStyle {
-            radius: 0.275,
+            radius: 0.250,
             rim_tube: 0.0175,
             flat_bottom: 1.0,
             spokes: 2,
@@ -794,7 +865,7 @@ fn wheel_style(kind: VehicleKind) -> WheelStyle {
             tilt: -0.52,
         },
         VehicleKind::Trailer => WheelStyle {
-            radius: 0.255,
+            radius: 0.230,
             rim_tube: 0.023,
             flat_bottom: 0.96,
             spokes: 2,
@@ -1224,43 +1295,7 @@ pub fn spawn_cabin(
     };
     // Wheel / cluster placement per vehicle (car space).
     let driver_z = eye.z;
-    let (wheel_pos, cluster_pos, cluster_w, speed_max, rpm_max) = match kind {
-        VehicleKind::SedanRwd => (
-            Vec3::new(eye.x + 0.50, eye.y - 0.175, driver_z),
-            Vec3::new(eye.x + 0.80, eye.y - 0.095, driver_z),
-            0.44,
-            260.0,
-            7_000.0,
-        ),
-        VehicleKind::SuvAwd => (
-            Vec3::new(eye.x + 0.52, eye.y - 0.20, driver_z),
-            Vec3::new(dash_x - 0.30, dash_y + 0.08, driver_z),
-            0.50,
-            240.0,
-            6_800.0,
-        ),
-        VehicleKind::VanFwd => (
-            Vec3::new(eye.x + 0.54, eye.y - 0.21, driver_z),
-            Vec3::new(dash_x - 0.32, dash_y + 0.03, driver_z),
-            0.56,
-            200.0,
-            5_200.0,
-        ),
-        VehicleKind::Bus => (
-            Vec3::new(eye.x + 0.58, eye.y - 0.18, driver_z),
-            Vec3::new(dash_x - 0.34, eye.y - 0.27, driver_z),
-            0.66,
-            140.0,
-            2_600.0,
-        ),
-        VehicleKind::Trailer => (
-            Vec3::new(eye.x + 0.55, eye.y - 0.17, driver_z),
-            Vec3::new(dash_x - 0.32, eye.y - 0.25, driver_z),
-            0.60,
-            140.0,
-            2_500.0,
-        ),
-    };
+    let (wheel_pos, cluster_pos, cluster_w, speed_max, rpm_max) = cockpit_layout(kind);
     if kind == VehicleKind::SedanRwd {
         // Sedan cabin shell geometry (roof/pillars/mirrors) unchanged;
         // the GLB dash stays, the new wheel + cluster sit in front of
@@ -1451,4 +1486,51 @@ pub fn spawn_cabin(
             spawn_cluster(parent, meshes, &mats, cluster_pos, cluster_w, speed_max, rpm_max);
             spawn_steering_wheel(parent, meshes, &mats, kind, wheel_pos);
         });
+}
+
+#[cfg(test)]
+mod cockpit_framing_tests {
+    use super::*;
+
+    const KINDS: [VehicleKind; 5] = [
+        VehicleKind::SedanRwd,
+        VehicleKind::SuvAwd,
+        VehicleKind::VanFwd,
+        VehicleKind::Bus,
+        VehicleKind::Trailer,
+    ];
+
+    /// Angle below the eye line (degrees) of a car-space point.
+    fn below_eye_deg(kind: VehicleKind, point: Vec3) -> f32 {
+        let eye = eye_point(kind);
+        ((eye.y - point.y) / (point.x - eye.x)).atan().to_degrees()
+    }
+
+    #[test]
+    fn rim_top_clears_the_road_vanishing_area() {
+        for kind in KINDS {
+            let (wheel, cluster, cluster_w, ..) = cockpit_layout(kind);
+            let r = cockpit_wheel_radius(kind);
+            let tilt = cockpit_wheel_tilt(kind);
+            // Top of the tilted rim: centre + rotated (0, r).
+            let rim_top = Vec3::new(wheel.x - r * tilt.sin(), wheel.y + r * tilt.cos(), wheel.z);
+            let rim_deg = below_eye_deg(kind, rim_top);
+            // ~10-11 deg by design; must stay well below the eye line
+            // (pre-v0.3.2 it was ~0 deg, bus above eye level) without
+            // sinking behind the dash/touch controls.
+            assert!((8.0..=13.0).contains(&rim_deg), "{kind:?} rim top {rim_deg} deg");
+            // Hub stays in frame (58 deg vertical FOV, ~1.6 deg pitch).
+            let hub_deg = below_eye_deg(kind, wheel);
+            assert!(hub_deg < 28.0, "{kind:?} hub {hub_deg} deg");
+            // Cluster centre reads over/through the upper rim: below
+            // the rim top angle is fine (through the wheel), but it
+            // must not hide behind the hub.
+            let cluster_deg = below_eye_deg(kind, cluster);
+            assert!(
+                cluster_deg > rim_deg - 3.0 && cluster_deg < hub_deg,
+                "{kind:?} cluster {cluster_deg} rim {rim_deg} hub {hub_deg}"
+            );
+            assert!(cluster_w > 0.3 && cluster_w < 0.7, "{kind:?} cluster width {cluster_w}");
+        }
+    }
 }

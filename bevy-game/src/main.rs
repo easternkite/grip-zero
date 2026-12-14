@@ -5,6 +5,7 @@ mod physics;
 
 mod audio;
 mod environment;
+mod game_rules;
 mod stage;
 mod vehicle_visual;
 
@@ -19,7 +20,7 @@ use bevy::input::touch::Touches;
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
 use bevy::window::{PresentMode, PrimaryWindow};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use physics::*;
 use vehicle_visual::{
     CabinRoot, ClusterNeedle, CockpitWheel, ExteriorOnly, TrailerRoot, VisualWheel,
@@ -162,6 +163,16 @@ struct Flow {
     load_step: u8,
     load_frames: u32,
     car_loaded: bool,
+    /// Staged scene build in progress (v0.3.2): target stage, current
+    /// step, whether it is the initial load (touch UI + camera upgrade
+    /// + stage select afterwards) vs a stage switch (countdown
+    /// afterwards), and worst frame time seen during the build.
+    build_stage: Option<usize>,
+    build_step: u8,
+    build_initial: bool,
+    build_wait: u32,
+    build_frames: u32,
+    build_worst_frame_ms: f32,
     /// Stage whose scene (environment + vehicle + weather) is built.
     scene_stage: Option<usize>,
     /// Bumped on every scene rebuild; per-scene caches key on it.
@@ -179,6 +190,12 @@ impl Default for Flow {
             load_step: 0,
             load_frames: 0,
             car_loaded: false,
+            build_stage: None,
+            build_step: 0,
+            build_initial: false,
+            build_wait: 0,
+            build_frames: 0,
+            build_worst_frame_ms: 0.0,
             scene_stage: None,
             scene_generation: 0,
         }
@@ -193,17 +210,23 @@ impl Default for Flow {
 struct SceneState {
     root: Option<Entity>,
     road: Option<environment::RoadCenterline>,
+    /// Environment builder between staged build steps.
+    env_builder: Option<environment::EnvironmentBuilder>,
     mesh_ids: Vec<bevy::asset::AssetId<Mesh>>,
     material_ids: Vec<bevy::asset::AssetId<StandardMaterial>>,
     pre_mesh_ids: Vec<bevy::asset::AssetId<Mesh>>,
     pre_material_ids: Vec<bevy::asset::AssetId<StandardMaterial>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Outcome {
     Running,
     Cleared(u8),
     Crashed,
+    /// Stage time limit reached (시간 초과).
+    TimedOut,
+    /// Stopped / spun out / sustained wrong-way (주행 불가).
+    Stuck,
 }
 
 #[derive(Resource)]
@@ -214,7 +237,13 @@ struct Game {
     vehicle: Vehicle,
     outcome: Outcome,
     elapsed: f32,
+    /// Damage touches (rail episodes + slow cone hits); mirrored from
+    /// `damage` for HUD / stars / audio. MAX_RAIL_TOUCHES ends the run.
     rail_touches: u32,
+    damage: game_rules::DamageTracker,
+    stuck: game_rules::StuckTracker,
+    /// Hard stage time limit (game_rules::timeout_s).
+    timeout_s: f32,
     top_speed_kmh: f32,
     peak_slip_deg: f32,
     cones: Vec<(f32, f32)>,
@@ -233,6 +262,7 @@ impl Game {
         let cones: Vec<(f32, f32)> =
             stage.cones.iter().map(|cone| (cone.s, cone.lateral)).collect();
         let start = stage.start;
+        let timeout_s = game_rules::timeout_s(stage.objective.as_ref(), stage.finish_s());
         Self {
             vehicle: Vehicle::new(
                 spec,
@@ -245,6 +275,9 @@ impl Game {
             outcome: Outcome::Running,
             elapsed: 0.0,
             rail_touches: 0,
+            damage: game_rules::DamageTracker::default(),
+            stuck: game_rules::StuckTracker::default(),
+            timeout_s,
             top_speed_kmh: 0.0,
             peak_slip_deg: 0.0,
             hit_cones: vec![false; cones.len()],
@@ -334,7 +367,7 @@ fn main() {
         // Pace first so the sleep is counted in the frame delta and the
         // GPU gets a real idle gap every frame on mobile.
         .add_systems(First, pace_frame)
-        .add_systems(Update, (responsive_ui_scale, loading_step, rebuild_scene, style_car_materials, menu_input, menu_tap_input, touch_input, input_and_physics, audio::audio_system, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
+        .add_systems(Update, (responsive_ui_scale, scene_build_step, style_car_materials, menu_input, menu_tap_input, touch_input, input_and_physics, audio::audio_system, sync_car, sync_steering_wheel, chase_camera, sync_car_visibility, layout_touch_ui, update_hud, restart_keys, sync_menu_ui, thermal_scaler).chain())
         .run();
 }
 
@@ -373,7 +406,7 @@ fn yaw_pitch_quat(yaw: f32, pitch: f32) -> Quat {
 fn setup(mut commands: Commands, assets: Res<AssetServer>, mut images: ResMut<Assets<Image>>, mut thermal: ResMut<Thermal>) {
     // Frame one must be cheap and present immediately: a plain camera and
     // the loading UI only. The environment, car, HDRI skybox and touch
-    // overlay spawn over the following frames in `loading_step`, so
+    // overlay spawn over the following frames in `scene_build_step`, so
     // first-launch shader/pipeline compilation and asset loading are
     // spread out instead of blocking the main thread into an ANR
     // (observed on Galaxy S25 Ultra: partial render + repeated
@@ -563,9 +596,6 @@ fn thermal_scaler(
     }
 }
 
-/// Staged startup: one heavy step every few frames while the loading
-/// screen animates, then hand over to stage select once the car scene
-/// has loaded.
 /// Snapshot mesh/material asset ids so the assets a scene creates can
 /// be removed again when the scene is rebuilt.
 fn capture_pre_assets(
@@ -582,47 +612,228 @@ fn finish_asset_capture(
     meshes: &Assets<Mesh>,
     materials: &Assets<StandardMaterial>,
 ) {
+    // HashSet membership: the old Vec::contains scan was O(n^2) over
+    // every mesh/material asset in the app on each scene build.
+    let pre_meshes: HashSet<_> = scene.pre_mesh_ids.iter().copied().collect();
+    let pre_materials: HashSet<_> = scene.pre_material_ids.iter().copied().collect();
     scene.mesh_ids = meshes
         .iter()
         .map(|(id, _)| id)
-        .filter(|id| !scene.pre_mesh_ids.contains(id))
+        .filter(|id| !pre_meshes.contains(id))
         .collect();
     scene.material_ids = materials
         .iter()
         .map(|(id, _)| id)
-        .filter(|id| !scene.pre_material_ids.contains(id))
+        .filter(|id| !pre_materials.contains(id))
         .collect();
+    scene.pre_mesh_ids.clear();
+    scene.pre_material_ids.clear();
 }
 
-/// Build the full stage scene (environment, vehicle, cabin, trailer,
-/// cones, gate, sun) under one root entity for the game's stage.
-fn spawn_stage_scene(
-    commands: &mut Commands,
-    assets: &AssetServer,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    game: &Game,
-    scene: &mut SceneState,
+/// Number of staged scene-build steps (see `scene_build_step`).
+const BUILD_STEPS: u8 = 10;
+/// Idle frames between build steps so the loading overlay presents
+/// (and first-launch pipeline compilation is spread) between the
+/// heavy spawns instead of stacking them back to back.
+const BUILD_STEP_GAP_FRAMES: u32 = 1;
+
+/// Staged scene build (v0.3.2 startup freeze fix), used for BOTH the
+/// initial load and stage switches. Previously the whole stage scene
+/// (environment ~1000 entities + vehicle + cabin + sun) spawned in
+/// one frame -- step 0 of the old loading sequence, and synchronously
+/// inside `rebuild_scene` on every stage switch -- which could block
+/// the phone's main thread into a system-UI ANR at game start. Now
+/// one bounded step runs per frame (with a gap frame between steps)
+/// behind the loading overlay, and the countdown only starts once
+/// the scene is ready:
+///
+/// 0 despawn old scene root        5 cones + gate + vehicle body
+/// 1 drop old assets, new root +   6 cabin + trailer
+///   environment builder           7 sun + weather/camera, asset capture
+/// 2 environment: road/rails       8 touch UI (initial load only)
+/// 3 environment: props            9 wait for the car GLB, then finish
+/// 4 environment: backdrop
+///
+/// Worst frame time during the build is logged on completion.
+#[allow(clippy::too_many_arguments)]
+fn scene_build_step(
+    mut commands: Commands,
+    assets: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    game: Res<Game>,
+    mut flow: ResMut<Flow>,
+    mut scene: ResMut<SceneState>,
+    cameras: Query<Entity, With<MainCamera>>,
+    mut clear: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    time: Res<Time>,
 ) {
-    capture_pre_assets(scene, meshes, materials);
-    let root = commands
-        .spawn((Transform::default(), Visibility::default()))
-        .id();
-    scene.root = Some(root);
-    let road = environment::spawn_environment(
-        root,
-        commands,
-        assets,
-        meshes,
-        materials,
-        &game.stage,
-        &environment::EnvironmentConfig {
-            density: if MOBILE { 0.55 } else if cfg!(target_arch = "wasm32") { 0.85 } else { 1.0 },
-        },
-    );
-    spawn_car_and_lights(root, commands, assets, meshes, materials, game, &road);
-    scene.road = Some(road);
-    finish_asset_capture(scene, meshes, materials);
+    // Trigger: initial load, or a stage switch whose scene is stale.
+    if flow.build_stage.is_none() {
+        if flow.screen == Screen::Loading && flow.scene_stage.is_none() {
+            flow.build_stage = Some(flow.stage);
+            flow.build_initial = true;
+        } else if flow.screen != Screen::Loading && flow.scene_stage != Some(flow.stage) {
+            // Stage switch: show the loading overlay while rebuilding;
+            // the countdown starts only after the scene is ready.
+            flow.build_stage = Some(flow.stage);
+            flow.build_initial = false;
+            flow.screen = Screen::Loading;
+        } else {
+            return;
+        }
+        flow.build_step = 0;
+        flow.build_wait = 0;
+        flow.build_frames = 0;
+        flow.build_worst_frame_ms = 0.0;
+        flow.load_step = 0;
+        flow.load_frames = 0;
+        flow.car_loaded = false;
+        info!(
+            "grip-zero: scene build started for stage {} ({}){}",
+            game.stage.id,
+            game.stage.vehicle_label,
+            if flow.build_initial { " [initial]" } else { "" }
+        );
+        return;
+    }
+
+    flow.build_frames += 1;
+    flow.load_frames += 1;
+    // Frame delta attributes the previous step's cost (plus render);
+    // skip the first frames, whose delta predates the build.
+    if flow.build_frames > 2 {
+        let frame_ms = time.delta_secs() * 1000.0;
+        if frame_ms > flow.build_worst_frame_ms {
+            flow.build_worst_frame_ms = frame_ms;
+        }
+        if frame_ms > 50.0 {
+            info!(
+                "grip-zero: scene build slow frame {:.1} ms after step {}",
+                frame_ms,
+                flow.build_step.saturating_sub(1)
+            );
+        }
+    }
+    if flow.build_wait > 0 {
+        flow.build_wait -= 1;
+        return;
+    }
+
+    let root = scene.root;
+    match flow.build_step {
+        0 => {
+            // Despawn the old scene wholesale (environment, vehicle,
+            // cabin, trailer, sun).
+            if let Some(old) = scene.root.take() {
+                commands.entity(old).despawn();
+            }
+            scene.env_builder = None;
+            scene.road = None;
+            flow.scene_generation += 1;
+        }
+        1 => {
+            // Drop the old scene's mesh/material assets so repeated
+            // switching does not leak, then set up the new root and
+            // environment builder (centerline only; props come later).
+            for id in scene.mesh_ids.drain(..) {
+                meshes.remove(id);
+            }
+            for id in scene.material_ids.drain(..) {
+                materials.remove(id);
+            }
+            capture_pre_assets(&mut scene, &meshes, &materials);
+            let root = commands
+                .spawn((Transform::default(), Visibility::default()))
+                .id();
+            scene.root = Some(root);
+            let builder = environment::EnvironmentBuilder::new(
+                root,
+                &game.stage,
+                &environment::EnvironmentConfig {
+                    density: if MOBILE {
+                        0.55
+                    } else if cfg!(target_arch = "wasm32") {
+                        0.85
+                    } else {
+                        1.0
+                    },
+                },
+            );
+            scene.road = Some(builder.road().clone());
+            scene.env_builder = Some(builder);
+        }
+        2 | 3 | 4 => {
+            if let Some(builder) = &mut scene.env_builder {
+                match flow.build_step {
+                    2 => builder.spawn_road_phase(&mut commands, &assets, &mut meshes, &mut materials),
+                    3 => builder.spawn_props_phase(&mut commands, &assets, &mut meshes, &mut materials),
+                    _ => builder.spawn_backdrop_phase(&mut commands, &assets, &mut meshes, &mut materials),
+                }
+            }
+            if flow.build_step == 4 {
+                if let Some(builder) = scene.env_builder.take() {
+                    scene.road = Some(builder.into_road());
+                }
+            }
+        }
+        5 => {
+            if let (Some(root), Some(road)) = (root, &scene.road) {
+                spawn_cones_gate_and_body(root, &mut commands, &assets, &mut meshes, &mut materials, &game, road);
+            }
+        }
+        6 => {
+            if let Some(root) = root {
+                spawn_cabin_and_trailer(root, &mut commands, &mut meshes, &mut materials, &game);
+            }
+        }
+        7 => {
+            if let Some(root) = root {
+                spawn_sun(root, &mut commands, &game);
+            }
+            if let Ok(camera) = cameras.single() {
+                if flow.build_initial {
+                    upgrade_camera(&mut commands, &assets, camera, &game.stage.weather);
+                } else {
+                    apply_weather(&mut commands, &assets, camera, &game.stage.weather, &mut clear, &mut ambient);
+                }
+            }
+            finish_asset_capture(&mut scene, &meshes, &materials);
+        }
+        8 => {
+            if flow.build_initial {
+                spawn_touch_ui(&mut commands, &assets);
+            }
+        }
+        _ => {
+            // Wait for the sedan GLB (procedural vehicles flip
+            // car_loaded immediately in style_car_materials), with a
+            // generous cap so a failed asset load cannot hang startup.
+            if !flow.car_loaded && flow.load_frames < 900 {
+                return;
+            }
+            let stage = flow.build_stage.take().unwrap_or(flow.stage);
+            flow.scene_stage = Some(stage);
+            info!(
+                "grip-zero: scene build complete for stage {} in {} frames, worst frame {:.1} ms",
+                game.stage.id, flow.build_frames, flow.build_worst_frame_ms
+            );
+            if flow.build_initial {
+                flow.screen = Screen::StageSelect;
+                info!("grip-zero: loading complete, stage select");
+            } else {
+                // Countdown only now that the scene is ready.
+                flow.countdown = 3.2;
+                flow.screen = Screen::Countdown;
+            }
+            return;
+        }
+    }
+    flow.build_step += 1;
+    flow.load_step = flow.build_step.min(BUILD_STEPS - 1);
+    flow.load_frames = 0;
+    flow.build_wait = BUILD_STEP_GAP_FRAMES;
 }
 
 /// Apply a stage's weather/lighting to the persistent camera and
@@ -665,97 +876,10 @@ fn apply_weather(
     ));
 }
 
-/// Stage switching: when the selected stage differs from the built
-/// scene, despawn the old scene wholesale (environment, vehicle,
-/// cabin, trailer, sun), drop its mesh/material assets, and build
-/// the new stage's scene + weather. Restarting the same stage does
-/// not rebuild.
-#[allow(clippy::too_many_arguments)]
-fn rebuild_scene(
-    mut commands: Commands,
-    assets: Res<AssetServer>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    game: Res<Game>,
-    mut flow: ResMut<Flow>,
-    mut scene: ResMut<SceneState>,
-    cameras: Query<Entity, With<MainCamera>>,
-    mut clear: ResMut<ClearColor>,
-    mut ambient: ResMut<GlobalAmbientLight>,
-) {
-    if flow.screen == Screen::Loading || flow.scene_stage == Some(flow.stage) {
-        return;
-    }
-    if let Some(root) = scene.root.take() {
-        commands.entity(root).despawn();
-    }
-    for id in scene.mesh_ids.drain(..) {
-        meshes.remove(id);
-    }
-    for id in scene.material_ids.drain(..) {
-        materials.remove(id);
-    }
-    scene.road = None;
-    spawn_stage_scene(&mut commands, &assets, &mut meshes, &mut materials, &game, &mut scene);
-    if let Ok(camera) = cameras.single() {
-        apply_weather(&mut commands, &assets, camera, &game.stage.weather, &mut clear, &mut ambient);
-    }
-    flow.scene_stage = Some(flow.stage);
-    flow.scene_generation += 1;
-    // Procedural vehicles are ready immediately; the sedan GLB flips
-    // this in style_car_materials once its scene has loaded.
-    flow.car_loaded = game.stage.vehicle != stage::VehicleKind::SedanRwd;
-    info!(
-        "grip-zero: scene rebuilt for stage {} ({})",
-        game.stage.id, game.stage.vehicle_label
-    );
-}
-
-fn loading_step(
-    mut commands: Commands,
-    assets: Res<AssetServer>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    game: Res<Game>,
-    mut flow: ResMut<Flow>,
-    mut scene: ResMut<SceneState>,
-    mut cameras: Query<Entity, With<MainCamera>>,
-) {
-    if flow.screen != Screen::Loading {
-        return;
-    }
-    flow.load_frames += 1;
-    match flow.load_step {
-        0 if flow.load_frames >= 6 => {
-            // Environment + vehicle for the initial stage, under the
-            // scene root a later stage switch despawns wholesale.
-            spawn_stage_scene(&mut commands, &assets, &mut meshes, &mut materials, &game, &mut scene);
-            flow.scene_stage = Some(flow.stage);
-            flow.scene_generation += 1;
-            flow.load_step = 1;
-            flow.load_frames = 0;
-        }
-        1 if flow.load_frames >= 4 => {
-            if let Ok(camera) = cameras.single_mut() {
-                upgrade_camera(&mut commands, &assets, camera, &game.stage.weather);
-            }
-            flow.load_step = 2;
-            flow.load_frames = 0;
-        }
-        2 if flow.load_frames >= 4 => {
-            spawn_touch_ui(&mut commands, &assets);
-            flow.load_step = 3;
-            flow.load_frames = 0;
-        }
-        3 if (flow.car_loaded && flow.load_frames >= 6) || flow.load_frames >= 900 => {
-            flow.screen = Screen::StageSelect;
-            info!("grip-zero: loading complete, stage select");
-        }
-        _ => {}
-    }
-}
-
-fn spawn_car_and_lights(
+/// Scene-build step 5: cones, finish gate, vehicle body (+ headlight
+/// beam). Split from the cabin/sun spawns so no single frame builds
+/// the whole vehicle (v0.3.2 staged build).
+fn spawn_cones_gate_and_body(
     root: Entity,
     commands: &mut Commands,
     assets: &AssetServer,
@@ -850,6 +974,17 @@ fn spawn_car_and_lights(
                 });
         });
 
+}
+
+/// Scene-build step 6: first-person cabin dressing + semi-trailer.
+fn spawn_cabin_and_trailer(
+    root: Entity,
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    game: &Game,
+) {
+    let kind = game.stage.vehicle;
     vehicle_visual::spawn_cabin(commands, root, meshes, materials, kind);
     if kind == stage::VehicleKind::Trailer {
         vehicle_visual::spawn_trailer(
@@ -860,7 +995,10 @@ fn spawn_car_and_lights(
             game.stage.weather.headlights,
         );
     }
+}
 
+/// Scene-build step 7 (with weather/camera): the sun.
+fn spawn_sun(root: Entity, commands: &mut Commands, game: &Game) {
     // Sun aligned with the HDRI sun; direction/intensity/colour are
     // the stage's weather data. Mobile gets a single 1024 cascade
     // with hardware filtering; desktop keeps 4096 x 4 Gaussian.
@@ -1136,8 +1274,13 @@ fn input_and_physics(
     let slip = game.vehicle.body_slip_deg().abs();
     game.peak_slip_deg = game.peak_slip_deg.max(slip);
 
-    // Guardrails in course (s, lateral) space, with the vehicle's
-    // real body half width; the trailer axle group is checked too.
+    // Run-ending rules (v0.3.2, game_rules): identical on every
+    // stage. Hard rail impact ends the run at a clear threshold,
+    // medium contacts count one damage touch per contact episode
+    // (3 touches = wrecked), slow cone hits share the damage budget,
+    // and stuck / spin-out / wrong-way / timeout guarantee every run
+    // ends even without a crash.
+    game.damage.tick(dt);
     let half_w = vehicle_visual::body_half_width(game.stage.vehicle);
     let limit = game.stage.road_half_width_m() - half_w;
     let trailer_lat = match (&game.vehicle.spec.trailer, &game.vehicle.trailer) {
@@ -1157,29 +1300,91 @@ fn input_and_physics(
         .unwrap_or(0.0);
     if rail_lat.abs() > limit {
         let side = rail_lat.signum();
-        let hard = game.vehicle.vy.abs() > 4.5 || game.vehicle.speed() > 38.0 && game.vehicle.heading.sin().abs() > 0.35;
-        if hard {
+        // Closing speed toward the rail and heading angle toward it.
+        // Physics vy is the lateral velocity in course coordinates;
+        // the trailer's swing adds lateral speed at the trailer axle
+        // group, approximated from yaw rate + articulation.
+        let mut closing = game.vehicle.vy * side;
+        // Trailer axle group swinging into the rail closes faster
+        // than the tractor's own lateral velocity: add the swing
+        // rate at the axle group when the trailer is the contact.
+        if let (Some(tspec), Some(tstate), Some(tlat)) =
+            (&game.vehicle.spec.trailer, &game.vehicle.trailer, trailer_lat)
+        {
+            if tlat.abs() >= game.vehicle.y.abs() {
+                let psi = game.vehicle.heading + tstate.angle;
+                let trailer_vy = game.vehicle.vy
+                    + tspec.hitch_x * game.vehicle.heading.cos() * game.vehicle.yaw_rate
+                    - tspec.axle_from_hitch * psi.cos() * (game.vehicle.yaw_rate + tstate.yaw_rate);
+                closing = closing.max(trailer_vy * side);
+            }
+        }
+        let heading_toward_deg =
+            (game.vehicle.heading.sin() * side).clamp(-1.0, 1.0).asin().to_degrees();
+        let impact = game_rules::classify_rail_impact(
+            closing,
+            heading_toward_deg,
+            game.vehicle.speed(),
+        );
+        if impact == game_rules::Impact::Hard {
+            info!(
+                "grip-zero: hard rail impact closing {:.2} m/s heading {:.0} deg speed {:.1} m/s",
+                closing,
+                heading_toward_deg,
+                game.vehicle.speed()
+            );
             game.outcome = Outcome::Crashed;
             flow.screen = Screen::Finished;
             return;
         }
-        // Push the combination back inside by the overshoot.
+        // Push the combination back inside by the overshoot and
+        // bounce/damp the lateral motion.
         game.vehicle.y -= side * (rail_lat.abs() - limit);
         game.vehicle.vy *= -0.2;
         game.vehicle.vx *= 0.93;
         game.vehicle.yaw_rate *= 0.5;
-        game.rail_touches += 1;
+        if impact == game_rules::Impact::Touch {
+            game.damage.register_rail_touch();
+            game.rail_touches = game.damage.touches;
+            if game.damage.is_wrecked() {
+                info!("grip-zero: wrecked after {} damage touches", game.rail_touches);
+                game.outcome = Outcome::Crashed;
+                flow.screen = Screen::Finished;
+                return;
+            }
+        }
+    } else if rail_lat.abs() < limit - 0.25 {
+        // Clearly off the rail: next contact is a new episode.
+        game.damage.clear_contact();
     }
 
-    // Cones.
+    // Cones: crash at speed, one damage touch when slow (same
+    // budget as rail touches, so non-cone stages still end via
+    // rail damage / stuck / timeout).
     let (vx, vy) = (game.vehicle.x, game.vehicle.y);
     for i in 0..game.cones.len() {
         let (cx, cy) = game.cones[i];
         let cone_radius = if matches!(game.stage.vehicle, stage::VehicleKind::Bus | stage::VehicleKind::Trailer) { 2.3 } else { 1.5 };
         if !game.hit_cones[i] && (cx - vx).hypot(cy - vy) < cone_radius {
             game.hit_cones[i] = true;
-            game.outcome = Outcome::Crashed;
-            flow.screen = Screen::Finished;
+            match game_rules::classify_cone_impact(game.vehicle.speed()) {
+                game_rules::Impact::Hard => {
+                    game.outcome = Outcome::Crashed;
+                    flow.screen = Screen::Finished;
+                    return;
+                }
+                _ => {
+                    game.damage.register_other_touch();
+                    game.rail_touches = game.damage.touches;
+                    game.vehicle.vx *= 0.85;
+                    game.vehicle.vy *= 0.85;
+                    if game.damage.is_wrecked() {
+                        game.outcome = Outcome::Crashed;
+                        flow.screen = Screen::Finished;
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -1193,6 +1398,33 @@ fn input_and_physics(
         if let Some(best) = flow.best_stars.get_mut(stage_index) {
             *best = (*best).max(stars);
         }
+        flow.screen = Screen::Finished;
+        return;
+    }
+
+    // Stuck / spin-out / wrong-way, then the stage time limit.
+    let (elapsed_now, speed_now, heading_deg_now) = (
+        game.elapsed,
+        game.vehicle.speed(),
+        game.vehicle.heading.to_degrees(),
+    );
+    if game.stuck.update(dt, elapsed_now, speed_now, heading_deg_now) {
+        info!(
+            "grip-zero: stuck/spin-out end at {:.1} s speed {:.2} m/s heading {:.0} deg",
+            game.elapsed,
+            game.vehicle.speed(),
+            game.vehicle.heading.to_degrees()
+        );
+        game.outcome = Outcome::Stuck;
+        flow.screen = Screen::Finished;
+        return;
+    }
+    if game.elapsed >= game.timeout_s {
+        info!(
+            "grip-zero: timeout end at {:.1} s (limit {:.1} s)",
+            game.elapsed, game.timeout_s
+        );
+        game.outcome = Outcome::TimedOut;
         flow.screen = Screen::Finished;
     }
 }
@@ -1271,10 +1503,12 @@ fn chase_camera(
     } else {
         // Driver eye point per vehicle; pitching gently down frames
         // the instruments, wheel and dashboard along the bottom
-        // while keeping the road and horizon clear above.
+        // while keeping the road and horizon clear above. v0.3.2:
+        // pitch eased (0.55 -> 0.40 over 14 m) with the raised eye /
+        // lowered wheel so the rim top clears the vanishing area.
         let eye = vehicle_visual::eye_point(game.stage.vehicle);
         let eye_world = car + fwd * eye.x + Vec3::Y * eye.y + right * eye.z;
-        (eye_world, eye_world + fwd * 14.0 - Vec3::Y * 0.55)
+        (eye_world, eye_world + fwd * 14.0 - Vec3::Y * 0.40)
     };
     if game.chase_cam {
         let k = (time.delta_secs() * 8.0).min(1.0);
@@ -3124,7 +3358,8 @@ fn sync_menu_ui(
         if let Ok(mut node) = bar.single_mut() {
             // Step progress plus a gentle pulse so the bar visibly animates
             // even while a heavy step runs between frames.
-            let base = (flow.load_step as f32 + (flow.load_frames as f32 / 24.0).min(0.9)) / 4.0;
+            let base = (flow.load_step as f32 + (flow.load_frames as f32 / 24.0).min(0.9))
+                / BUILD_STEPS as f32;
             let pulse = (time.elapsed_secs() * 2.2).sin() * 0.012;
             node.width = Val::Percent(((base + pulse).clamp(0.03, 0.99)) * 100.0);
         }
@@ -3147,9 +3382,9 @@ fn sync_menu_ui(
     for (label, mut text) in &mut texts.p0() {
         let msg = match label {
             MenuLabel::LoadingStatus => match flow.load_step {
-                0 => "로딩 중… 도로를 깔고 있어요".to_string(),
-                1 => "로딩 중… 차량을 불러오고 있어요".to_string(),
-                2 => "로딩 중… 조작 UI를 준비하고 있어요".to_string(),
+                0..=4 => "로딩 중… 도로를 깔고 있어요".to_string(),
+                5..=7 => "로딩 중… 차량을 불러오고 있어요".to_string(),
+                8 => "로딩 중… 조작 UI를 준비하고 있어요".to_string(),
                 _ => "로딩 중… 거의 다 됐어요".to_string(),
             },
             MenuLabel::Countdown => {
@@ -3158,6 +3393,8 @@ fn sync_menu_ui(
             }
             MenuLabel::ResultTitle => match game.outcome {
                 Outcome::Crashed => "사고 발생".to_string(),
+                Outcome::TimedOut => "시간 초과".to_string(),
+                Outcome::Stuck => "주행 불가".to_string(),
                 _ => "스테이지 클리어".to_string(),
             },
             MenuLabel::ResultTime => {

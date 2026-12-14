@@ -587,619 +587,716 @@ pub struct EnvironmentConfig {
     pub density: f32,
 }
 
-/// Spawn the whole dressed environment for a stage definition: the
-/// centerline and the surface ribbons are generated from the stage's
-/// course/surface data, and every prop is placed in centerline
-/// coordinates. Returns the centerline so gameplay code can share
-/// the same road definition.
-pub fn spawn_environment(
+/// Staged environment builder (v0.3.2 startup freeze fix).
+///
+/// The dressed environment used to spawn in a single frame (~1000
+/// entities + merged ribbon/mountain meshes), which on the phone
+/// could block the main thread long enough to ANR at game start and
+/// on every stage switch. The builder splits the exact same spawn
+/// sequence (same RNG order, same placements) into three phases the
+/// caller runs on successive frames behind the loading overlay:
+///
+/// 1. `spawn_road_phase` -- road ribbons, shoulders, markings, rails.
+/// 2. `spawn_props_phase` -- streetlights, pines, mounds/shrubs.
+/// 3. `spawn_backdrop_phase` -- buildings, signs, gantries, mountains.
+pub struct EnvironmentBuilder {
     parent: Entity,
-    commands: &mut Commands,
-    assets: &AssetServer,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    stage: &StageDef,
-    config: &EnvironmentConfig,
-) -> RoadCenterline {
-    let course = stage
-        .course
-        .as_ref()
-        .expect("environment is only spawned for a defined course");
-    let points: Vec<Vec3> = course
-        .centerline_points()
-        .iter()
-        .map(|point| Vec3::new(point.x, point.y, point.z))
-        .collect();
-    let mut road = RoadCenterline::from_points(points, course.start_s());
-    {
-        let mut at = 0.0;
-        let mut legs = Vec::new();
-        for segment in &course.segments {
-            legs.push((at, segment.banking_deg));
-            at += segment.length_m();
-        }
-        legs.push((at, 0.0)); // runout un-banks, like the physics
-        road.set_banking(&legs);
-    }
-    let (s_min, s_max) = (road.start_s(), road.end_s());
-    let half_w = course.half_width_m;
-    let gap = |base: f32| base / config.density.clamp(0.25, 1.0);
-    let cheap = config.density < 0.99;
-    let mut rng = Rng::new(0x6772_6970_7a65_726f);
+    road: RoadCenterline,
+    s_min: f32,
+    s_max: f32,
+    half_w: f32,
+    density: f32,
+    cheap: bool,
+    min_radius: f32,
+    course_length: f32,
+    surfaces: Vec<crate::stage::SurfaceSegment>,
+    rng: Rng,
+}
 
-    // --- Road surface sections, generated from the stage's surface
-    // segments so the visuals always match the physics mu map. Edge
-    // segments stretch over the approach/runout dressing. A
-    // split-mu lateral strip is drawn as a slight overlay on its
-    // base segment; stage data lateral is physics coordinates
-    // (positive = driver's left) while ribbon lateral points to the
-    // driver's right, hence the sign flip.
-    let course_length = course.length_m();
-    for segment in &stage.surfaces {
-        let s0 = if segment.s_start <= 0.0 { s_min } else { segment.s_start };
-        let s1 = if segment.s_end >= course_length { s_max } else { segment.s_end };
-        let (lat_a, lat_b, height) = if segment.is_full_width() {
-            (-half_w, half_w, 0.0)
-        } else {
-            let lat_a = (-segment.lat_max.unwrap_or(half_w)).clamp(-half_w, half_w);
-            let lat_b = (-segment.lat_min.unwrap_or(-half_w)).clamp(-half_w, half_w);
-            (lat_a, lat_b, 0.005)
-        };
-        if s1 <= s0 || lat_b <= lat_a {
-            continue;
+impl EnvironmentBuilder {
+    pub fn new(
+        parent: Entity,
+        stage: &StageDef,
+        config: &EnvironmentConfig,
+    ) -> Self {
+        let course = stage
+            .course
+            .as_ref()
+            .expect("environment is only spawned for a defined course");
+        let points: Vec<Vec3> = course
+            .centerline_points()
+            .iter()
+            .map(|point| Vec3::new(point.x, point.y, point.z))
+            .collect();
+        let mut road = RoadCenterline::from_points(points, course.start_s());
+        {
+            let mut at = 0.0;
+            let mut legs = Vec::new();
+            for segment in &course.segments {
+                legs.push((at, segment.banking_deg));
+                at += segment.length_m();
+            }
+            legs.push((at, 0.0)); // runout un-banks, like the physics
+            road.set_banking(&legs);
         }
-        let mesh = flat_ribbon(&road, s0, s1, lat_a, lat_b, height, 6.0);
-        commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(materials.add(pbr(
-                assets,
-                segment.texture_stem(),
-                segment.roughness(),
-            ))),
-            Transform::default(),
-        ));
+        let (s_min, s_max) = (road.start_s(), road.end_s());
+        let half_w = course.half_width_m;
+        let cheap = config.density < 0.99;
+        let rng = Rng::new(0x6772_6970_7a65_726f);
+        // On a curved course the wide snow field / far skyline / mountain
+        // ring would fold over the inside of the curve; pull them in to
+        // the tightest radius so dressing never crosses the road.
+        let min_radius = course
+            .segments
+            .iter()
+            .filter_map(|segment| match segment.shape {
+                crate::stage::CourseShape::Curve { radius_m, .. } => Some(radius_m),
+                crate::stage::CourseShape::Straight { .. } => None,
+            })
+            .fold(f32::INFINITY, f32::min);
+        Self {
+            parent,
+            road,
+            s_min,
+            s_max,
+            half_w,
+            density: config.density,
+            cheap,
+            min_radius,
+            course_length: course.length_m(),
+            surfaces: stage.surfaces.clone(),
+            rng,
+        }
     }
 
-    // --- Snow shoulders + wide snow field ---
-    let snow_mat = materials.add(pbr(assets, "snow_02", 0.95));
-    for side in [-1.0_f32, 1.0] {
-        let (a, b) = if side > 0.0 { (half_w, 46.0) } else { (-46.0, -half_w) };
-        let mesh = flat_ribbon(&road, s_min, s_max, a, b, -0.03, 7.0);
+    pub fn road(&self) -> &RoadCenterline {
+        &self.road
+    }
+
+    pub fn into_road(self) -> RoadCenterline {
+        self.road
+    }
+
+    /// Phase 1: road surface ribbons, snow shoulders/field, lane markings, rumble strips, guardrails + posts + reflectors.
+    pub fn spawn_road_phase(
+        &mut self,
+        commands: &mut Commands,
+        assets: &AssetServer,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        let parent = self.parent;
+        let road = &self.road;
+        let (s_min, s_max, half_w) = (self.s_min, self.s_max, self.half_w);
+        #[allow(unused_variables)]
+        let cheap = self.cheap;
+        #[allow(unused_variables)]
+        let min_radius = self.min_radius;
+        let density = self.density;
+        let gap = |base: f32| base / density.clamp(0.25, 1.0);
+        #[allow(unused_variables)]
+        let rng = &mut self.rng;
+        // --- Road surface sections, generated from the stage's surface
+        // segments so the visuals always match the physics mu map. Edge
+        // segments stretch over the approach/runout dressing. A
+        // split-mu lateral strip is drawn as a slight overlay on its
+        // base segment; stage data lateral is physics coordinates
+        // (positive = driver's left) while ribbon lateral points to the
+        // driver's right, hence the sign flip.
+        let course_length = self.course_length;
+        for segment in &self.surfaces {
+            let s0 = if segment.s_start <= 0.0 { s_min } else { segment.s_start };
+            let s1 = if segment.s_end >= course_length { s_max } else { segment.s_end };
+            let (lat_a, lat_b, height) = if segment.is_full_width() {
+                (-half_w, half_w, 0.0)
+            } else {
+                let lat_a = (-segment.lat_max.unwrap_or(half_w)).clamp(-half_w, half_w);
+                let lat_b = (-segment.lat_min.unwrap_or(-half_w)).clamp(-half_w, half_w);
+                (lat_a, lat_b, 0.005)
+            };
+            if s1 <= s0 || lat_b <= lat_a {
+                continue;
+            }
+            let mesh = flat_ribbon(&road, s0, s1, lat_a, lat_b, height, 6.0);
+            commands.spawn((ChildOf(parent),
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(materials.add(pbr(
+                    assets,
+                    segment.texture_stem(),
+                    segment.roughness(),
+                ))),
+                Transform::default(),
+            ));
+        }
+
+        // --- Snow shoulders + wide snow field ---
+        let snow_mat = materials.add(pbr(assets, "snow_02", 0.95));
+        for side in [-1.0_f32, 1.0] {
+            let (a, b) = if side > 0.0 { (half_w, 46.0) } else { (-46.0, -half_w) };
+            let mesh = flat_ribbon(&road, s_min, s_max, a, b, -0.03, 7.0);
+            commands.spawn((ChildOf(parent),
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(snow_mat.clone()),
+                Transform::default(),
+                NotShadowCaster,
+            ));
+        }
+        let field_half = 460.0f32.min(min_radius * 0.9);
+        let field = flat_ribbon(&road, s_min - 200.0, s_max + 200.0, -field_half, field_half, -0.12, 9.0);
         commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(mesh)),
+            Mesh3d(meshes.add(field)),
             MeshMaterial3d(snow_mat.clone()),
             Transform::default(),
             NotShadowCaster,
         ));
-    }
-    // On a curved course the wide snow field / far skyline / mountain
-    // ring would fold over the inside of the curve; pull them in to
-    // the tightest radius so dressing never crosses the road.
-    let min_radius = course
-        .segments
-        .iter()
-        .filter_map(|segment| match segment.shape {
-            crate::stage::CourseShape::Curve { radius_m, .. } => Some(radius_m),
-            crate::stage::CourseShape::Straight { .. } => None,
-        })
-        .fold(f32::INFINITY, f32::min);
-    let field_half = 460.0f32.min(min_radius * 0.9);
-    let field = flat_ribbon(&road, s_min - 200.0, s_max + 200.0, -field_half, field_half, -0.12, 9.0);
-    commands.spawn((ChildOf(parent),
-        Mesh3d(meshes.add(field)),
-        MeshMaterial3d(snow_mat.clone()),
-        Transform::default(),
-        NotShadowCaster,
-    ));
 
-    // --- Lane markings: solid edge lines, dashed centre line, rumble strips ---
-    let marking_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.94, 0.95, 0.96),
-        perceptual_roughness: 0.6,
-        emissive: LinearRgba::rgb(14.0, 14.0, 14.0),
-        ..default()
-    });
-    for side in [-1.0_f32, 1.0] {
-        let lat = side * (half_w - 0.45);
-        let mesh = flat_ribbon(&road, s_min, s_max, lat - 0.09, lat + 0.09, 0.02, 6.0);
-        commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(marking_mat.clone()),
-            Transform::default(),
-            NotShadowCaster,
-        ));
-    }
-    let dash_mesh = meshes.add(Cuboid::new(4.5, 0.03, 0.18));
-    let mut s = s_min + 6.0;
-    while s < s_max {
-        commands.spawn((ChildOf(parent),
-            Mesh3d(dash_mesh.clone()),
-            MeshMaterial3d(marking_mat.clone()),
-            road.transform(s, 0.0, 0.02),
-            NotShadowCaster,
-        ));
-        s += gap(12.0);
-    }
-    let rumble_mat = materials.add(StandardMaterial {
-        base_color_texture: Some(tiled(assets, "textures/env/rumble.png", true)),
-        perceptual_roughness: 0.8,
-        ..default()
-    });
-    for side in [-1.0_f32, 1.0] {
-        let lat = side * (half_w - 0.16);
-        // uv_tile 0.9 m: one red/white pair per 0.9 m along the road.
-        let mesh = flat_ribbon(&road, s_min, s_max, lat - 0.15, lat + 0.15, 0.015, 0.9);
-        commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(rumble_mat.clone()),
-            Transform::default(),
-            NotShadowCaster,
-        ));
-    }
-
-    // --- Guardrails: two W-beam bands + posts, both sides ---
-    let rail_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.52, 0.55, 0.60),
-        metallic: 0.9,
-        perceptual_roughness: 0.46,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
-    let rail_dark_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.42, 0.45, 0.50),
-        metallic: 0.85,
-        perceptual_roughness: 0.45,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
-    for side in [-1.0_f32, 1.0] {
-        let lat = side * (half_w + 0.35);
-        for (y0, y1, mat) in [(0.72, 1.02, &rail_mat), (0.34, 0.56, &rail_dark_mat)] {
-            let mesh = vertical_ribbon(&road, s_min, s_max, lat, y0, y1);
+        // --- Lane markings: solid edge lines, dashed centre line, rumble strips ---
+        let marking_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.94, 0.95, 0.96),
+            perceptual_roughness: 0.6,
+            emissive: LinearRgba::rgb(14.0, 14.0, 14.0),
+            ..default()
+        });
+        for side in [-1.0_f32, 1.0] {
+            let lat = side * (half_w - 0.45);
+            let mesh = flat_ribbon(&road, s_min, s_max, lat - 0.09, lat + 0.09, 0.02, 6.0);
             commands.spawn((ChildOf(parent),
                 Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(mat.clone()),
+                MeshMaterial3d(marking_mat.clone()),
                 Transform::default(),
-            ));
-        }
-    }
-    let post_mesh = meshes.add(Cuboid::new(0.16, 1.05, 0.16));
-    let post_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.36, 0.38, 0.42),
-        metallic: 0.8,
-        perceptual_roughness: 0.5,
-        ..default()
-    });
-    let mut s = s_min;
-    while s < s_max {
-        for side in [-1.0_f32, 1.0] {
-            commands.spawn((ChildOf(parent),
-                Mesh3d(post_mesh.clone()),
-                MeshMaterial3d(post_mat.clone()),
-                road.transform(s, side * (half_w + 0.5), 0.52),
-            ));
-        }
-        s += gap(8.0);
-    }
-    // Red/white delineator reflectors on the rail.
-    let reflector_mesh = meshes.add(Cuboid::new(0.06, 0.16, 0.22));
-    let reflector_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.9, 0.12, 0.1),
-        emissive: LinearRgba::rgb(26.0, 3.0, 2.0),
-        ..default()
-    });
-    let mut s = s_min + 12.0;
-    while s < s_max {
-        for side in [-1.0_f32, 1.0] {
-            commands.spawn((ChildOf(parent),
-                Mesh3d(reflector_mesh.clone()),
-                MeshMaterial3d(reflector_mat.clone()),
-                road.transform(s, side * (half_w + 0.28), 0.87),
                 NotShadowCaster,
             ));
         }
-        s += gap(24.0);
-    }
-
-    // --- Streetlights: staggered both sides, arm over the road ---
-    let lamp_mesh = meshes.add(streetlight_mesh());
-    let lamp_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.45,
-        metallic: 0.55,
-        ..default()
-    });
-    let lens_mesh = meshes.add(Cuboid::new(0.26, 0.05, 0.95));
-    let lens_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        emissive: LinearRgba::rgb(6_000.0, 4_900.0, 3_200.0),
-        ..default()
-    });
-    let glow_mesh = meshes.add(glow_mesh());
-    let glow_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(1.0, 0.86, 0.62, 0.5),
-        base_color_texture: Some(assets.load("textures/env/glow.png")),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
-    let mut s = -30.0;
-    let mut lamp_index = 0usize;
-    while s < s_max - 20.0 {
-        for side in [-1.0_f32, 1.0] {
-            let ss = s + if side > 0.0 { 0.0 } else { 18.0 };
-            // Mesh arm reaches toward local -Z; yaw 180 on the left side so
-            // it reaches over the road there too.
-            let extra_yaw = if side > 0.0 { 0.0 } else { std::f32::consts::PI };
-            let lat = side * (half_w + 1.7);
+        let dash_mesh = meshes.add(Cuboid::new(4.5, 0.03, 0.18));
+        let mut s = s_min + 6.0;
+        while s < s_max {
             commands.spawn((ChildOf(parent),
-                Mesh3d(lamp_mesh.clone()),
-                MeshMaterial3d(lamp_mat.clone()),
-                road.transform_with(ss, lat, 0.0, extra_yaw, Vec3::ONE),
-            ));
-            // Lens + glow at the head: 3.45 m in from the pole, 9.35 m up.
-            let head_lat = lat - side * 3.45;
-            commands.spawn((ChildOf(parent),
-                Mesh3d(lens_mesh.clone()),
-                MeshMaterial3d(lens_mat.clone()),
-                road.transform_with(ss, head_lat, 9.34, extra_yaw, Vec3::ONE),
+                Mesh3d(dash_mesh.clone()),
+                MeshMaterial3d(marking_mat.clone()),
+                road.transform(s, 0.0, 0.02),
                 NotShadowCaster,
             ));
+            s += gap(12.0);
+        }
+        let rumble_mat = materials.add(StandardMaterial {
+            base_color_texture: Some(tiled(assets, "textures/env/rumble.png", true)),
+            perceptual_roughness: 0.8,
+            ..default()
+        });
+        for side in [-1.0_f32, 1.0] {
+            let lat = side * (half_w - 0.16);
+            // uv_tile 0.9 m: one red/white pair per 0.9 m along the road.
+            let mesh = flat_ribbon(&road, s_min, s_max, lat - 0.15, lat + 0.15, 0.015, 0.9);
             commands.spawn((ChildOf(parent),
-                Mesh3d(glow_mesh.clone()),
-                MeshMaterial3d(glow_mat.clone()),
-                road.transform_with(ss, head_lat, 9.3, extra_yaw, Vec3::splat(2.6)),
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(rumble_mat.clone()),
+                Transform::default(),
                 NotShadowCaster,
             ));
-            lamp_index += 1;
         }
-        s += gap(36.0);
-    }
-    let _ = lamp_index;
 
-    // --- Pine trees: two staggered rows per side + scattered clusters ---
-    let pine_meshes = [
-        meshes.add(pine_mesh(101, 8)),
-        meshes.add(pine_mesh(202, 9)),
-        meshes.add(pine_mesh(303, 8)),
-    ];
-    let pine_mat = materials.add(StandardMaterial {
-        base_color: Color::linear_rgb(1.55, 1.55, 1.55),
-        perceptual_roughness: 0.92,
-        ..default()
-    });
-    let spawn_pine = |commands: &mut Commands, rng: &mut Rng, s: f32, lat: f32, scale: f32| {
-        let mesh = rng.pick(&pine_meshes).clone();
-        let mut pine = commands.spawn((ChildOf(parent),
-            Mesh3d(mesh),
-            MeshMaterial3d(pine_mat.clone()),
-            road.transform_with(
-                s,
-                lat,
-                -0.1,
-                rng.range(0.0, std::f32::consts::TAU),
-                Vec3::new(scale, scale * rng.range(0.9, 1.25), scale),
-            ),
-        ));
-        if cheap {
-            pine.insert(NotShadowCaster);
-        }
-    };
-    let mut s = s_min + 4.0;
-    while s < s_max {
+        // --- Guardrails: two W-beam bands + posts, both sides ---
+        let rail_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.52, 0.55, 0.60),
+            metallic: 0.9,
+            perceptual_roughness: 0.46,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let rail_dark_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.42, 0.45, 0.50),
+            metallic: 0.85,
+            perceptual_roughness: 0.45,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
         for side in [-1.0_f32, 1.0] {
-            let lat = side * rng.range(half_w + 3.4, half_w + 8.5);
-            let (ps, pscale) = (s + rng.range(-3.0, 3.0), rng.range(0.85, 1.35));
-            spawn_pine(commands, &mut rng, ps, lat, pscale);
-        }
-        s += gap(13.0);
-    }
-    let mut s = s_min + 10.0;
-    while s < s_max {
-        for side in [-1.0_f32, 1.0] {
-            if rng.f32() < 0.82 {
-                let lat = side * rng.range(half_w + 11.0, half_w + 20.0);
-                let (ps, pscale) = (s + rng.range(-5.0, 5.0), rng.range(1.15, 1.7));
-                spawn_pine(commands, &mut rng, ps, lat, pscale);
-            }
-        }
-        s += gap(19.0);
-    }
-
-    // --- Snow mounds / shrubs along the shoulders ---
-    let mound_mesh = meshes.add(Sphere::new(1.0).mesh().uv(12, 8));
-    let mound_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.93, 0.95, 0.99),
-        perceptual_roughness: 0.95,
-        ..default()
-    });
-    let shrub_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.16, 0.26, 0.19),
-        perceptual_roughness: 0.95,
-        ..default()
-    });
-    let mut s = s_min;
-    while s < s_max {
-        for side in [-1.0_f32, 1.0] {
-            if rng.f32() < 0.75 {
-                let lat = side * rng.range(half_w + 1.6, half_w + 5.5);
-                let sc = rng.range(0.7, 1.9);
+            let lat = side * (half_w + 0.35);
+            for (y0, y1, mat) in [(0.72, 1.02, &rail_mat), (0.34, 0.56, &rail_dark_mat)] {
+                let mesh = vertical_ribbon(&road, s_min, s_max, lat, y0, y1);
                 commands.spawn((ChildOf(parent),
-                    Mesh3d(mound_mesh.clone()),
-                    MeshMaterial3d(if rng.f32() < 0.4 { shrub_mat.clone() } else { mound_mat.clone() }),
-                    road.transform_with(
-                        s + rng.range(-4.0, 4.0),
-                        lat,
-                        -0.25 * sc,
-                        rng.range(0.0, 3.14),
-                        Vec3::new(sc * rng.range(1.0, 1.8), sc * 0.55, sc),
-                    ),
-                    NotShadowCaster,
+                    Mesh3d(meshes.add(mesh)),
+                    MeshMaterial3d(mat.clone()),
+                    Transform::default(),
                 ));
             }
         }
-        s += gap(11.0);
+        let post_mesh = meshes.add(Cuboid::new(0.16, 1.05, 0.16));
+        let post_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.36, 0.38, 0.42),
+            metallic: 0.8,
+            perceptual_roughness: 0.5,
+            ..default()
+        });
+        let mut s = s_min;
+        while s < s_max {
+            for side in [-1.0_f32, 1.0] {
+                commands.spawn((ChildOf(parent),
+                    Mesh3d(post_mesh.clone()),
+                    MeshMaterial3d(post_mat.clone()),
+                    road.transform(s, side * (half_w + 0.5), 0.52),
+                ));
+            }
+            s += gap(8.0);
+        }
+        // Red/white delineator reflectors on the rail.
+        let reflector_mesh = meshes.add(Cuboid::new(0.06, 0.16, 0.22));
+        let reflector_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.9, 0.12, 0.1),
+            emissive: LinearRgba::rgb(26.0, 3.0, 2.0),
+            ..default()
+        });
+        let mut s = s_min + 12.0;
+        while s < s_max {
+            for side in [-1.0_f32, 1.0] {
+                commands.spawn((ChildOf(parent),
+                    Mesh3d(reflector_mesh.clone()),
+                    MeshMaterial3d(reflector_mat.clone()),
+                    road.transform(s, side * (half_w + 0.28), 0.87),
+                    NotShadowCaster,
+                ));
+            }
+            s += gap(24.0);
+        }
     }
 
-    // --- Buildings: near row + hazy far skyline row, both sides ---
-    let facades = ["facade_glass", "facade_resi", "facade_office", "facade_dark", "facade_brick"];
-    // Material variants per facade with window-grid repeats matched to
-    // building size classes, so windows stay a believable size.
-    let mut facade_mats: Vec<Vec<Handle<StandardMaterial>>> = Vec::new();
-    for name in facades {
-        let mut variants = Vec::new();
-        for (rx, ry) in [(1.0_f32, 1.0_f32), (1.0, 1.0), (1.0, 2.0), (1.0, 2.0), (1.0, 3.0)] {
-            variants.push(materials.add(StandardMaterial {
-                base_color: Color::linear_rgb(1.9, 1.9, 1.95),
-                base_color_texture: Some(tiled(assets, leak(format!("textures/env/{name}.png")), true)),
-                emissive_texture: Some(tiled(assets, leak(format!("textures/env/{name}_e.png")), true)),
-                emissive: LinearRgba::rgb(30.0, 25.0, 17.0),
-                perceptual_roughness: 0.42,
-                metallic: 0.08,
-                uv_transform: bevy::math::Affine2::from_scale(Vec2::new(rx, ry)),
-                ..default()
-            }));
+    /// Phase 2: streetlights, pine trees, snow mounds / shrubs.
+    pub fn spawn_props_phase(
+        &mut self,
+        commands: &mut Commands,
+        assets: &AssetServer,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        let parent = self.parent;
+        let road = &self.road;
+        let (s_min, s_max, half_w) = (self.s_min, self.s_max, self.half_w);
+        #[allow(unused_variables)]
+        let cheap = self.cheap;
+        #[allow(unused_variables)]
+        let min_radius = self.min_radius;
+        let density = self.density;
+        let gap = |base: f32| base / density.clamp(0.25, 1.0);
+        #[allow(unused_variables)]
+        let rng = &mut self.rng;
+        // --- Streetlights: staggered both sides, arm over the road ---
+        let lamp_mesh = meshes.add(streetlight_mesh());
+        let lamp_mat = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: 0.45,
+            metallic: 0.55,
+            ..default()
+        });
+        let lens_mesh = meshes.add(Cuboid::new(0.26, 0.05, 0.95));
+        let lens_mat = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            emissive: LinearRgba::rgb(6_000.0, 4_900.0, 3_200.0),
+            ..default()
+        });
+        let glow_mesh = meshes.add(glow_mesh());
+        let glow_mat = materials.add(StandardMaterial {
+            base_color: Color::srgba(1.0, 0.86, 0.62, 0.5),
+            base_color_texture: Some(assets.load("textures/env/glow.png")),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        let mut s = -30.0;
+        let mut lamp_index = 0usize;
+        while s < s_max - 20.0 {
+            for side in [-1.0_f32, 1.0] {
+                let ss = s + if side > 0.0 { 0.0 } else { 18.0 };
+                // Mesh arm reaches toward local -Z; yaw 180 on the left side so
+                // it reaches over the road there too.
+                let extra_yaw = if side > 0.0 { 0.0 } else { std::f32::consts::PI };
+                let lat = side * (half_w + 1.7);
+                commands.spawn((ChildOf(parent),
+                    Mesh3d(lamp_mesh.clone()),
+                    MeshMaterial3d(lamp_mat.clone()),
+                    road.transform_with(ss, lat, 0.0, extra_yaw, Vec3::ONE),
+                ));
+                // Lens + glow at the head: 3.45 m in from the pole, 9.35 m up.
+                let head_lat = lat - side * 3.45;
+                commands.spawn((ChildOf(parent),
+                    Mesh3d(lens_mesh.clone()),
+                    MeshMaterial3d(lens_mat.clone()),
+                    road.transform_with(ss, head_lat, 9.34, extra_yaw, Vec3::ONE),
+                    NotShadowCaster,
+                ));
+                commands.spawn((ChildOf(parent),
+                    Mesh3d(glow_mesh.clone()),
+                    MeshMaterial3d(glow_mat.clone()),
+                    road.transform_with(ss, head_lat, 9.3, extra_yaw, Vec3::splat(2.6)),
+                    NotShadowCaster,
+                ));
+                lamp_index += 1;
+            }
+            s += gap(36.0);
         }
-        facade_mats.push(variants);
-    }
-    let cube_mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
-    let roof_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.80, 0.84, 0.90), // snow-covered roofs
-        perceptual_roughness: 0.9,
-        ..default()
-    });
-    let spawn_building = |commands: &mut Commands,
-                          rng: &mut Rng,
-                          s: f32,
-                          side: f32,
-                          edge_lat: f32,
-                          height: f32,
-                          far: bool| {
-        let along = rng.range(17.0, 30.0); // footprint along road
-        let depth = rng.range(15.0, 26.0); // footprint lateral
-        let lat = side * (edge_lat + depth * 0.5);
-        let facade = rng.pick(&facade_mats);
-        let variant = if height > 68.0 {
-            4
-        } else if height > 44.0 {
-            2
-        } else {
-            0
+        let _ = lamp_index;
+
+        // --- Pine trees: two staggered rows per side + scattered clusters ---
+        let pine_meshes = [
+            meshes.add(pine_mesh(101, 8)),
+            meshes.add(pine_mesh(202, 9)),
+            meshes.add(pine_mesh(303, 8)),
+        ];
+        let pine_mat = materials.add(StandardMaterial {
+            base_color: Color::linear_rgb(1.55, 1.55, 1.55),
+            perceptual_roughness: 0.92,
+            ..default()
+        });
+        let spawn_pine = |commands: &mut Commands, rng: &mut Rng, s: f32, lat: f32, scale: f32| {
+            let mesh = rng.pick(&pine_meshes).clone();
+            let mut pine = commands.spawn((ChildOf(parent),
+                Mesh3d(mesh),
+                MeshMaterial3d(pine_mat.clone()),
+                road.transform_with(
+                    s,
+                    lat,
+                    -0.1,
+                    rng.range(0.0, std::f32::consts::TAU),
+                    Vec3::new(scale, scale * rng.range(0.9, 1.25), scale),
+                ),
+            ));
+            if cheap {
+                pine.insert(NotShadowCaster);
+            }
         };
-        let yaw = rng.range(-0.025, 0.025);
-        let mut building = commands.spawn((ChildOf(parent),
-            Mesh3d(cube_mesh.clone()),
-            MeshMaterial3d(facade[variant].clone()),
-            road.transform_with(s, lat, height * 0.5 - 0.6, yaw, Vec3::new(along, height, depth)),
-        ));
-        if far || cheap {
-            building.insert(NotShadowCaster);
+        let mut s = s_min + 4.0;
+        while s < s_max {
+            for side in [-1.0_f32, 1.0] {
+                let lat = side * rng.range(half_w + 3.4, half_w + 8.5);
+                let (ps, pscale) = (s + rng.range(-3.0, 3.0), rng.range(0.85, 1.35));
+                spawn_pine(commands, &mut *rng, ps, lat, pscale);
+            }
+            s += gap(13.0);
         }
-        // Snow roof slab + occasional rooftop plant box.
-        commands.spawn((ChildOf(parent),
-            Mesh3d(cube_mesh.clone()),
-            MeshMaterial3d(roof_mat.clone()),
-            road.transform_with(
-                s,
-                lat,
-                height - 0.45,
-                yaw,
-                Vec3::new(along + 0.5, 0.5, depth + 0.5),
-            ),
-            NotShadowCaster,
-        ));
-        if rng.f32() < 0.45 {
+        let mut s = s_min + 10.0;
+        while s < s_max {
+            for side in [-1.0_f32, 1.0] {
+                if rng.f32() < 0.82 {
+                    let lat = side * rng.range(half_w + 11.0, half_w + 20.0);
+                    let (ps, pscale) = (s + rng.range(-5.0, 5.0), rng.range(1.15, 1.7));
+                    spawn_pine(commands, &mut *rng, ps, lat, pscale);
+                }
+            }
+            s += gap(19.0);
+        }
+
+        // --- Snow mounds / shrubs along the shoulders ---
+        let mound_mesh = meshes.add(Sphere::new(1.0).mesh().uv(12, 8));
+        let mound_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.93, 0.95, 0.99),
+            perceptual_roughness: 0.95,
+            ..default()
+        });
+        let shrub_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.16, 0.26, 0.19),
+            perceptual_roughness: 0.95,
+            ..default()
+        });
+        let mut s = s_min;
+        while s < s_max {
+            for side in [-1.0_f32, 1.0] {
+                if rng.f32() < 0.75 {
+                    let lat = side * rng.range(half_w + 1.6, half_w + 5.5);
+                    let sc = rng.range(0.7, 1.9);
+                    commands.spawn((ChildOf(parent),
+                        Mesh3d(mound_mesh.clone()),
+                        MeshMaterial3d(if rng.f32() < 0.4 { shrub_mat.clone() } else { mound_mat.clone() }),
+                        road.transform_with(
+                            s + rng.range(-4.0, 4.0),
+                            lat,
+                            -0.25 * sc,
+                            rng.range(0.0, 3.14),
+                            Vec3::new(sc * rng.range(1.0, 1.8), sc * 0.55, sc),
+                        ),
+                        NotShadowCaster,
+                    ));
+                }
+            }
+            s += gap(11.0);
+        }
+    }
+
+    /// Phase 3: buildings + skyline, road signs, overhead gantries, mountain backdrop.
+    pub fn spawn_backdrop_phase(
+        &mut self,
+        commands: &mut Commands,
+        assets: &AssetServer,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        let parent = self.parent;
+        let road = &self.road;
+        let (s_min, s_max, half_w) = (self.s_min, self.s_max, self.half_w);
+        #[allow(unused_variables)]
+        let cheap = self.cheap;
+        #[allow(unused_variables)]
+        let min_radius = self.min_radius;
+        let density = self.density;
+        let gap = |base: f32| base / density.clamp(0.25, 1.0);
+        #[allow(unused_variables)]
+        let rng = &mut self.rng;
+        // --- Buildings: near row + hazy far skyline row, both sides ---
+        let facades = ["facade_glass", "facade_resi", "facade_office", "facade_dark", "facade_brick"];
+        // Material variants per facade with window-grid repeats matched to
+        // building size classes, so windows stay a believable size.
+        let mut facade_mats: Vec<Vec<Handle<StandardMaterial>>> = Vec::new();
+        for name in facades {
+            let mut variants = Vec::new();
+            for (rx, ry) in [(1.0_f32, 1.0_f32), (1.0, 1.0), (1.0, 2.0), (1.0, 2.0), (1.0, 3.0)] {
+                variants.push(materials.add(StandardMaterial {
+                    base_color: Color::linear_rgb(1.9, 1.9, 1.95),
+                    base_color_texture: Some(tiled(assets, leak(format!("textures/env/{name}.png")), true)),
+                    emissive_texture: Some(tiled(assets, leak(format!("textures/env/{name}_e.png")), true)),
+                    emissive: LinearRgba::rgb(30.0, 25.0, 17.0),
+                    perceptual_roughness: 0.42,
+                    metallic: 0.08,
+                    uv_transform: bevy::math::Affine2::from_scale(Vec2::new(rx, ry)),
+                    ..default()
+                }));
+            }
+            facade_mats.push(variants);
+        }
+        let cube_mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+        let roof_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.80, 0.84, 0.90), // snow-covered roofs
+            perceptual_roughness: 0.9,
+            ..default()
+        });
+        let spawn_building = |commands: &mut Commands,
+                              rng: &mut Rng,
+                              s: f32,
+                              side: f32,
+                              edge_lat: f32,
+                              height: f32,
+                              far: bool| {
+            let along = rng.range(17.0, 30.0); // footprint along road
+            let depth = rng.range(15.0, 26.0); // footprint lateral
+            let lat = side * (edge_lat + depth * 0.5);
+            let facade = rng.pick(&facade_mats);
+            let variant = if height > 68.0 {
+                4
+            } else if height > 44.0 {
+                2
+            } else {
+                0
+            };
+            let yaw = rng.range(-0.025, 0.025);
+            let mut building = commands.spawn((ChildOf(parent),
+                Mesh3d(cube_mesh.clone()),
+                MeshMaterial3d(facade[variant].clone()),
+                road.transform_with(s, lat, height * 0.5 - 0.6, yaw, Vec3::new(along, height, depth)),
+            ));
+            if far || cheap {
+                building.insert(NotShadowCaster);
+            }
+            // Snow roof slab + occasional rooftop plant box.
             commands.spawn((ChildOf(parent),
                 Mesh3d(cube_mesh.clone()),
                 MeshMaterial3d(roof_mat.clone()),
                 road.transform_with(
-                    s + rng.range(-along * 0.22, along * 0.22),
-                    lat + rng.range(-depth * 0.2, depth * 0.2),
-                    height + rng.range(0.8, 1.8),
+                    s,
+                    lat,
+                    height - 0.45,
                     yaw,
-                    Vec3::new(rng.range(4.0, 8.0), rng.range(1.6, 3.4), rng.range(4.0, 7.0)),
+                    Vec3::new(along + 0.5, 0.5, depth + 0.5),
                 ),
                 NotShadowCaster,
             ));
-        }
-    };
-    // Near row: varied heights, a few low commercial blocks close in.
-    for side in [-1.0_f32, 1.0] {
-        let mut s = s_min + rng.range(0.0, 18.0);
-        while s < s_max {
-            let roll = rng.f32();
-            let (edge, height) = if roll < 0.18 {
-                (rng.range(24.0, 30.0), rng.range(9.0, 15.0))
-            } else if roll < 0.72 {
-                (rng.range(38.0, 52.0), rng.range(18.0, 40.0))
-            } else {
-                (rng.range(45.0, 62.0), rng.range(40.0, 60.0))
-            };
-            spawn_building(commands, &mut rng, s, side, edge, height, false);
-            s += gap(rng.range(34.0, 52.0));
-        }
-        // Far skyline row: taller, read through haze.
-        let mut s = s_min - 40.0 + rng.range(0.0, 30.0);
-        while s < s_max + 120.0 {
-            let far_scale = (min_radius / 220.0).clamp(0.45, 1.0);
-            let edge = rng.range(88.0, 150.0) * far_scale;
-            let height = rng.range(36.0, 80.0);
-            spawn_building(commands, &mut rng, s, side, edge, height, true);
-            s += gap(rng.range(48.0, 78.0));
-        }
-    }
-
-    // --- Korean road signs ---
-    let sign_post_mesh = meshes.add(Cuboid::new(0.12, 1.0, 0.12));
-    let sign_back_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.55, 0.58, 0.62),
-        metallic: 0.7,
-        perceptual_roughness: 0.5,
-        ..default()
-    });
-    let sign_mat = |materials: &mut Assets<StandardMaterial>, name: &'static str| {
-        materials.add(StandardMaterial {
-            base_color_texture: Some(assets.load(leak(format!("textures/env/{name}.png")))),
-            emissive_texture: Some(assets.load(leak(format!("textures/env/{name}.png")))),
-            // Retroreflective sheeting: readable even in shade.
-            emissive: LinearRgba::rgb(12.0, 12.0, 12.0),
-            perceptual_roughness: 0.35,
-            ..default()
-        })
-    };
-    // Board facing approaching traffic (face normal = -tangent).
-    let spawn_sign = |commands: &mut Commands,
-                      meshes: &mut Assets<Mesh>,
-                      s: f32,
-                      side: f32,
-                      lat: f32,
-                      center_h: f32,
-                      w: f32,
-                      h: f32,
-                      mat: Handle<StandardMaterial>| {
-        if !(s_min..=s_max).contains(&s) {
-            return;
-        }
-        let face_yaw = -std::f32::consts::FRAC_PI_2;
-        commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(Cuboid::new(0.08, h, w))),
-            MeshMaterial3d(sign_back_mat.clone()),
-            road.transform(s, lat, center_h),
-        ));
-        commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(Rectangle::new(w, h))),
-            MeshMaterial3d(mat),
-            // Slightly toward approaching traffic from the board centre.
-            road.transform_with(s - 0.06, lat, center_h, face_yaw, Vec3::ONE),
-            NotShadowCaster,
-        ));
-        for offset in [-w * 0.32, w * 0.32] {
-            let post_h = center_h - h * 0.5;
-            commands.spawn((ChildOf(parent),
-                Mesh3d(sign_post_mesh.clone()),
-                MeshMaterial3d(sign_back_mat.clone()),
-                road.transform_with(s, lat + offset, post_h * 0.5, 0.0, Vec3::new(1.0, post_h, 1.0)),
-            ));
-        }
-        let _ = side;
-    };
-    let seoul = sign_mat(materials, "sign_seoul");
-    let gangneung = sign_mat(materials, "sign_gangneung");
-    let rest = sign_mat(materials, "sign_rest");
-    let speed = sign_mat(materials, "sign_speed80");
-    let gugan = sign_mat(materials, "sign_gugan");
-    let ice = sign_mat(materials, "sign_ice");
-    let sign_lat = half_w + 2.6;
-    // Direction signs alternate sides like a real expressway.
-    spawn_sign(commands, meshes, 95.0, 1.0, sign_lat, 3.4, 3.4, 2.55, seoul.clone());
-    spawn_sign(commands, meshes, 420.0, 1.0, sign_lat, 3.4, 3.4, 2.55, gangneung.clone());
-    spawn_sign(commands, meshes, 760.0, -1.0, -sign_lat, 3.2, 3.2, 2.0, rest.clone());
-    spawn_sign(commands, meshes, 1080.0, 1.0, sign_lat, 3.4, 3.4, 2.55, seoul.clone());
-    spawn_sign(commands, meshes, 1330.0, 1.0, sign_lat, 3.4, 3.4, 2.55, gangneung);
-    spawn_sign(commands, meshes, 240.0, -1.0, -sign_lat, 3.2, 3.2, 2.0, rest);
-    // Speed limit + section-control plates, right side, repeated.
-    for s in [55.0, 520.0, 980.0] {
-        spawn_sign(commands, meshes, s, 1.0, sign_lat, 2.9, 1.15, 1.15, speed.clone());
-        spawn_sign(commands, meshes, s, 1.0, sign_lat, 1.85, 1.35, 0.68, gugan.clone());
-    }
-    // Black-ice warnings before the icy zones.
-    for s in [205.0, 1065.0] {
-        spawn_sign(commands, meshes, s, 1.0, sign_lat, 2.6, 1.5, 1.5, ice.clone());
-    }
-
-    // --- Overhead gantry signs ---
-    let gantry_mat = sign_mat(materials, "sign_gantry");
-    let truss_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.40, 0.43, 0.47),
-        metallic: 0.85,
-        perceptual_roughness: 0.4,
-        ..default()
-    });
-    for s in [330.0, 880.0].into_iter().filter(|s| (s_min..=s_max).contains(s)) {
+            if rng.f32() < 0.45 {
+                commands.spawn((ChildOf(parent),
+                    Mesh3d(cube_mesh.clone()),
+                    MeshMaterial3d(roof_mat.clone()),
+                    road.transform_with(
+                        s + rng.range(-along * 0.22, along * 0.22),
+                        lat + rng.range(-depth * 0.2, depth * 0.2),
+                        height + rng.range(0.8, 1.8),
+                        yaw,
+                        Vec3::new(rng.range(4.0, 8.0), rng.range(1.6, 3.4), rng.range(4.0, 7.0)),
+                    ),
+                    NotShadowCaster,
+                ));
+            }
+        };
+        // Near row: varied heights, a few low commercial blocks close in.
         for side in [-1.0_f32, 1.0] {
+            let mut s = s_min + rng.range(0.0, 18.0);
+            while s < s_max {
+                let roll = rng.f32();
+                let (edge, height) = if roll < 0.18 {
+                    (rng.range(24.0, 30.0), rng.range(9.0, 15.0))
+                } else if roll < 0.72 {
+                    (rng.range(38.0, 52.0), rng.range(18.0, 40.0))
+                } else {
+                    (rng.range(45.0, 62.0), rng.range(40.0, 60.0))
+                };
+                spawn_building(commands, &mut *rng, s, side, edge, height, false);
+                s += gap(rng.range(34.0, 52.0));
+            }
+            // Far skyline row: taller, read through haze.
+            let mut s = s_min - 40.0 + rng.range(0.0, 30.0);
+            while s < s_max + 120.0 {
+                let far_scale = (min_radius / 220.0).clamp(0.45, 1.0);
+                let edge = rng.range(88.0, 150.0) * far_scale;
+                let height = rng.range(36.0, 80.0);
+                spawn_building(commands, &mut *rng, s, side, edge, height, true);
+                s += gap(rng.range(48.0, 78.0));
+            }
+        }
+
+        // --- Korean road signs ---
+        let sign_post_mesh = meshes.add(Cuboid::new(0.12, 1.0, 0.12));
+        let sign_back_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.55, 0.58, 0.62),
+            metallic: 0.7,
+            perceptual_roughness: 0.5,
+            ..default()
+        });
+        let sign_mat = |materials: &mut Assets<StandardMaterial>, name: &'static str| {
+            materials.add(StandardMaterial {
+                base_color_texture: Some(assets.load(leak(format!("textures/env/{name}.png")))),
+                emissive_texture: Some(assets.load(leak(format!("textures/env/{name}.png")))),
+                // Retroreflective sheeting: readable even in shade.
+                emissive: LinearRgba::rgb(12.0, 12.0, 12.0),
+                perceptual_roughness: 0.35,
+                ..default()
+            })
+        };
+        // Board facing approaching traffic (face normal = -tangent).
+        let spawn_sign = |commands: &mut Commands,
+                          meshes: &mut Assets<Mesh>,
+                          s: f32,
+                          side: f32,
+                          lat: f32,
+                          center_h: f32,
+                          w: f32,
+                          h: f32,
+                          mat: Handle<StandardMaterial>| {
+            if !(s_min..=s_max).contains(&s) {
+                return;
+            }
+            let face_yaw = -std::f32::consts::FRAC_PI_2;
             commands.spawn((ChildOf(parent),
-                Mesh3d(meshes.add(Cuboid::new(0.42, 7.6, 0.42))),
+                Mesh3d(meshes.add(Cuboid::new(0.08, h, w))),
+                MeshMaterial3d(sign_back_mat.clone()),
+                road.transform(s, lat, center_h),
+            ));
+            commands.spawn((ChildOf(parent),
+                Mesh3d(meshes.add(Rectangle::new(w, h))),
+                MeshMaterial3d(mat),
+                // Slightly toward approaching traffic from the board centre.
+                road.transform_with(s - 0.06, lat, center_h, face_yaw, Vec3::ONE),
+                NotShadowCaster,
+            ));
+            for offset in [-w * 0.32, w * 0.32] {
+                let post_h = center_h - h * 0.5;
+                commands.spawn((ChildOf(parent),
+                    Mesh3d(sign_post_mesh.clone()),
+                    MeshMaterial3d(sign_back_mat.clone()),
+                    road.transform_with(s, lat + offset, post_h * 0.5, 0.0, Vec3::new(1.0, post_h, 1.0)),
+                ));
+            }
+            let _ = side;
+        };
+        let seoul = sign_mat(materials, "sign_seoul");
+        let gangneung = sign_mat(materials, "sign_gangneung");
+        let rest = sign_mat(materials, "sign_rest");
+        let speed = sign_mat(materials, "sign_speed80");
+        let gugan = sign_mat(materials, "sign_gugan");
+        let ice = sign_mat(materials, "sign_ice");
+        let sign_lat = half_w + 2.6;
+        // Direction signs alternate sides like a real expressway.
+        spawn_sign(commands, meshes, 95.0, 1.0, sign_lat, 3.4, 3.4, 2.55, seoul.clone());
+        spawn_sign(commands, meshes, 420.0, 1.0, sign_lat, 3.4, 3.4, 2.55, gangneung.clone());
+        spawn_sign(commands, meshes, 760.0, -1.0, -sign_lat, 3.2, 3.2, 2.0, rest.clone());
+        spawn_sign(commands, meshes, 1080.0, 1.0, sign_lat, 3.4, 3.4, 2.55, seoul.clone());
+        spawn_sign(commands, meshes, 1330.0, 1.0, sign_lat, 3.4, 3.4, 2.55, gangneung);
+        spawn_sign(commands, meshes, 240.0, -1.0, -sign_lat, 3.2, 3.2, 2.0, rest);
+        // Speed limit + section-control plates, right side, repeated.
+        for s in [55.0, 520.0, 980.0] {
+            spawn_sign(commands, meshes, s, 1.0, sign_lat, 2.9, 1.15, 1.15, speed.clone());
+            spawn_sign(commands, meshes, s, 1.0, sign_lat, 1.85, 1.35, 0.68, gugan.clone());
+        }
+        // Black-ice warnings before the icy zones.
+        for s in [205.0, 1065.0] {
+            spawn_sign(commands, meshes, s, 1.0, sign_lat, 2.6, 1.5, 1.5, ice.clone());
+        }
+
+        // --- Overhead gantry signs ---
+        let gantry_mat = sign_mat(materials, "sign_gantry");
+        let truss_mat = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.40, 0.43, 0.47),
+            metallic: 0.85,
+            perceptual_roughness: 0.4,
+            ..default()
+        });
+        for s in [330.0, 880.0].into_iter().filter(|s| (s_min..=s_max).contains(s)) {
+            for side in [-1.0_f32, 1.0] {
+                commands.spawn((ChildOf(parent),
+                    Mesh3d(meshes.add(Cuboid::new(0.42, 7.6, 0.42))),
+                    MeshMaterial3d(truss_mat.clone()),
+                    road.transform(s, side * (half_w + 1.2), 3.8),
+                ));
+            }
+            commands.spawn((ChildOf(parent),
+                Mesh3d(meshes.add(Cuboid::new(0.35, 0.5, half_w * 2.0 + 2.8))),
                 MeshMaterial3d(truss_mat.clone()),
-                road.transform(s, side * (half_w + 1.2), 3.8),
+                road.transform(s, 0.0, 7.45),
+            ));
+            commands.spawn((ChildOf(parent),
+                Mesh3d(meshes.add(Cuboid::new(0.12, 2.3, 9.2))),
+                MeshMaterial3d(sign_back_mat.clone()),
+                road.transform(s, 0.0, 6.1),
+            ));
+            commands.spawn((ChildOf(parent),
+                Mesh3d(meshes.add(Rectangle::new(9.2, 2.3))),
+                MeshMaterial3d(gantry_mat.clone()),
+                road.transform_with(s - 0.09, 0.0, 6.1, -std::f32::consts::FRAC_PI_2, Vec3::ONE),
+                NotShadowCaster,
             ));
         }
-        commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(Cuboid::new(0.35, 0.5, half_w * 2.0 + 2.8))),
-            MeshMaterial3d(truss_mat.clone()),
-            road.transform(s, 0.0, 7.45),
-        ));
-        commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(Cuboid::new(0.12, 2.3, 9.2))),
-            MeshMaterial3d(sign_back_mat.clone()),
-            road.transform(s, 0.0, 6.1),
-        ));
-        commands.spawn((ChildOf(parent),
-            Mesh3d(meshes.add(Rectangle::new(9.2, 2.3))),
-            MeshMaterial3d(gantry_mat.clone()),
-            road.transform_with(s - 0.09, 0.0, 6.1, -std::f32::consts::FRAC_PI_2, Vec3::ONE),
-            NotShadowCaster,
-        ));
-    }
 
-    // --- Mountain backdrop both sides + across the far end ---
-    let mountain_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.95,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
-    for (side, seed) in [(-1.0_f32, 777u64), (1.0, 888)] {
-        let lat_scale = (min_radius / 320.0).clamp(0.32, 1.0);
-        let mesh = mountain_ridge(&road, side, seed, s_min - 260.0, s_max + 320.0, lat_scale);
+        // --- Mountain backdrop both sides + across the far end ---
+        let mountain_mat = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: 0.95,
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        });
+        for (side, seed) in [(-1.0_f32, 777u64), (1.0, 888)] {
+            let lat_scale = (min_radius / 320.0).clamp(0.32, 1.0);
+            let mesh = mountain_ridge(&road, side, seed, s_min - 260.0, s_max + 320.0, lat_scale);
+            commands.spawn((ChildOf(parent),
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(mountain_mat.clone()),
+                Transform::default(),
+                NotShadowCaster,
+            ));
+        }
+        // End-cap range across the road far past the finish, built from a
+        // cross centerline so it follows the same frame math.
+        let end_frame = road.frame(s_max + 260.0);
+        let cross = RoadCenterline::from_points(
+            vec![
+                end_frame.position - end_frame.right * 700.0,
+                end_frame.position + end_frame.right * 700.0,
+            ],
+            -700.0,
+        );
+        let mesh = mountain_ridge(&cross, 1.0, 999, -700.0, 700.0, 1.0);
         commands.spawn((ChildOf(parent),
             Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(mountain_mat.clone()),
+            MeshMaterial3d(mountain_mat),
             Transform::default(),
             NotShadowCaster,
         ));
     }
-    // End-cap range across the road far past the finish, built from a
-    // cross centerline so it follows the same frame math.
-    let end_frame = road.frame(s_max + 260.0);
-    let cross = RoadCenterline::from_points(
-        vec![
-            end_frame.position - end_frame.right * 700.0,
-            end_frame.position + end_frame.right * 700.0,
-        ],
-        -700.0,
-    );
-    let mesh = mountain_ridge(&cross, 1.0, 999, -700.0, 700.0, 1.0);
-    commands.spawn((ChildOf(parent),
-        Mesh3d(meshes.add(mesh)),
-        MeshMaterial3d(mountain_mat),
-        Transform::default(),
-        NotShadowCaster,
-    ));
-
-    road
 }

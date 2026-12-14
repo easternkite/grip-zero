@@ -18,7 +18,11 @@
 //! Cost discipline (thermal profile unchanged): buffers are rendered
 //! once, lazily, on the first user interaction (which is also the web
 //! autoplay gate -- no `AudioPlayer` exists before it), cached per
-//! vehicle, and the per-frame path only writes sink speed/volume when
+//! vehicle, and -- v0.3.2 -- spread one buffer per frame: rendering
+//! all ten common buffers (incl. two 8 s BGM loops) plus both engine
+//! layers in the single tap-to-start frame was a startup freeze /
+//! ANR contributor on the phone. The per-frame path only writes
+//! sink speed/volume when
 //! the value actually moved. No allocations in the audio update.
 //! Skid/wind/BGM gains update at 20 Hz; engine pitch/volume every
 //! frame so revs and shift cuts stay responsive.
@@ -744,6 +748,14 @@ struct Applied {
 pub struct AudioState {
     unlocked: bool,
     muted: bool,
+    /// Staged common-buffer rendering: next buffer index to render
+    /// (0 = waiting for the first gesture, 1..=10 rendering).
+    init_step: u8,
+    /// Common handles rendered so far, in CommonHandles field order.
+    common_partial: [Option<Handle<PcmSource>>; 10],
+    /// Engine layer rendering in progress: (vehicle, light handle)
+    /// while the load layer renders on the next frame.
+    engine_pending: Option<(VehicleKind, Handle<PcmSource>)>,
     common: Option<CommonHandles>,
     engine_cache: [Option<(Handle<PcmSource>, Handle<PcmSource>)>; 5],
     engine_kind: Option<VehicleKind>,
@@ -777,6 +789,9 @@ impl Default for AudioState {
         Self {
             unlocked: false,
             muted: false,
+            init_step: 0,
+            common_partial: std::array::from_fn(|_| None),
+            engine_pending: None,
             common: None,
             engine_cache: std::array::from_fn(|_| None),
             engine_kind: None,
@@ -924,29 +939,58 @@ pub fn audio_system(
     mut state: ResMut<AudioState>,
     mut sinks: Query<&mut AudioSink>,
 ) {
-    // Autoplay gate (web) + lazy init: nothing is rendered or played
-    // before the first key / click / touch anywhere.
+    // Autoplay gate (web) + lazy init, staged one buffer per frame
+    // (v0.3.2): the first tap used to synthesize every common buffer
+    // (skid/wind/turbo loops, two 8 s BGM loops, one-shots) and both
+    // engine layers in a single frame -- a visible freeze exactly
+    // when the player taps to start. Now each frame renders at most
+    // one buffer; loops spawn once all ten exist (~10 frames, well
+    // inside the countdown), and engine layers render on their own
+    // two frames below.
     if !state.unlocked {
-        let gesture = should_unlock(
-            keys.get_just_pressed().next().is_some(),
-            mouse.just_pressed(MouseButton::Left),
-            touches.iter_just_pressed().next().is_some(),
-        );
-        if !gesture {
+        if state.init_step == 0 {
+            let gesture = should_unlock(
+                keys.get_just_pressed().next().is_some(),
+                mouse.just_pressed(MouseButton::Left),
+                touches.iter_just_pressed().next().is_some(),
+            );
+            if !gesture {
+                state.prev_screen = flow.screen;
+                return;
+            }
+            state.init_step = 1;
+        }
+        let step = state.init_step as usize; // 1..=10
+        let handle = sources.add(PcmSource::new(match step {
+            1 => render_skid_loop(),
+            2 => render_wind_loop(),
+            3 => render_turbo_loop(),
+            4 => render_bgm_loop(false),
+            5 => render_bgm_loop(true),
+            6 => render_beep(660.0, 0.14),
+            7 => render_beep(990.0, 0.38),
+            8 => render_click(),
+            9 => render_impact(),
+            _ => render_jingle(),
+        }));
+        state.common_partial[step - 1] = Some(handle);
+        state.init_step += 1;
+        if state.init_step <= 10 {
             state.prev_screen = flow.screen;
             return;
         }
+        let mut take = |i: usize| state.common_partial[i].take().unwrap();
         let common = CommonHandles {
-            skid: sources.add(PcmSource::new(render_skid_loop())),
-            wind: sources.add(PcmSource::new(render_wind_loop())),
-            turbo: sources.add(PcmSource::new(render_turbo_loop())),
-            bgm_menu: sources.add(PcmSource::new(render_bgm_loop(false))),
-            bgm_drive: sources.add(PcmSource::new(render_bgm_loop(true))),
-            beep_low: sources.add(PcmSource::new(render_beep(660.0, 0.14))),
-            beep_go: sources.add(PcmSource::new(render_beep(990.0, 0.38))),
-            click: sources.add(PcmSource::new(render_click())),
-            impact: sources.add(PcmSource::new(render_impact())),
-            jingle: sources.add(PcmSource::new(render_jingle())),
+            skid: take(0),
+            wind: take(1),
+            turbo: take(2),
+            bgm_menu: take(3),
+            bgm_drive: take(4),
+            beep_low: take(5),
+            beep_go: take(6),
+            click: take(7),
+            impact: take(8),
+            jingle: take(9),
         };
         state.skid_entity = Some(spawn_loop(&mut commands, &common.skid));
         state.wind_entity = Some(spawn_loop(&mut commands, &common.wind));
@@ -955,7 +999,9 @@ pub fn audio_system(
         state.common = Some(common);
         state.unlocked = true;
         state.rpm_smooth = game.vehicle.rpm;
-        info!("grip-zero: audio unlocked on first interaction");
+        info!("grip-zero: audio unlocked (staged buffer render complete)");
+        state.prev_screen = flow.screen;
+        return;
     }
 
     if keys.just_pressed(KeyCode::KeyO) {
@@ -983,17 +1029,28 @@ pub fn audio_system(
         }
         let index = kind_index(game.stage.vehicle);
         if state.engine_cache[index].is_none() {
-            let light = sources.add(PcmSource::new(render_engine_layer(
-                &profile,
-                false,
-                0xe001_0000 + index as u32,
-            )));
-            let load = sources.add(PcmSource::new(render_engine_layer(
-                &profile,
-                true,
-                0xe002_0000 + index as u32,
-            )));
-            state.engine_cache[index] = Some((light, load));
+            // Render one engine layer per frame (v0.3.2): light this
+            // frame, load + spawn next frame.
+            match state.engine_pending.take() {
+                Some((pending_kind, light)) if pending_kind == game.stage.vehicle => {
+                    let load = sources.add(PcmSource::new(render_engine_layer(
+                        &profile,
+                        true,
+                        0xe002_0000 + index as u32,
+                    )));
+                    state.engine_cache[index] = Some((light, load));
+                }
+                _ => {
+                    let light = sources.add(PcmSource::new(render_engine_layer(
+                        &profile,
+                        false,
+                        0xe001_0000 + index as u32,
+                    )));
+                    state.engine_pending = Some((game.stage.vehicle, light));
+                    state.prev_screen = screen;
+                    return;
+                }
+            }
         }
         let (light, load) = state.engine_cache[index].clone().unwrap();
         state.light_entity = Some(spawn_loop(&mut commands, &light));
@@ -1062,6 +1119,12 @@ pub fn audio_system(
             }
             Outcome::Crashed => {
                 play_oneshot(&mut commands, &common.impact, ONESHOT_GAIN, 0.68, state.muted)
+            }
+            Outcome::TimedOut => {
+                play_oneshot(&mut commands, &common.beep_low, ONESHOT_GAIN, 0.7, state.muted)
+            }
+            Outcome::Stuck => {
+                play_oneshot(&mut commands, &common.impact, ONESHOT_GAIN * 0.6, 0.85, state.muted)
             }
             Outcome::Running => {}
         }
