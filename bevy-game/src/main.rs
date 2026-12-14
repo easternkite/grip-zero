@@ -1732,7 +1732,13 @@ fn chase_camera(
     if let Projection::Perspective(perspective) = &mut *projection {
         // A slightly wider first-person lens keeps the wheel, instruments and
         // dashboard in frame without losing the road ahead.
-        perspective.fov = if game.chase_cam { 45.0_f32.to_radians() } else { 58.0_f32.to_radians() };
+        // v0.3.5: cockpit FOV 58 -> 65 deg (open cockpit: road
+        // owns the upper two thirds, whole modeled wheel in frame).
+        perspective.fov = if game.chase_cam {
+            45.0_f32.to_radians()
+        } else {
+            vehicle_visual::COCKPIT_FOV_DEG.to_radians()
+        };
         perspective.far = if MOBILE { 1600.0 } else { 4000.0 };
     }
     let (car, yaw, pitch, _) = road_pose(&scene, v.x, v.y, v.heading);
@@ -1749,12 +1755,12 @@ fn chase_camera(
     } else {
         // Driver eye point per vehicle; pitching gently down frames
         // the instruments, wheel and dashboard along the bottom
-        // while keeping the road and horizon clear above. v0.3.2:
-        // pitch eased (0.55 -> 0.40 over 14 m) with the raised eye /
-        // lowered wheel so the rim top clears the vanishing area.
+        // while keeping the road and horizon clear above. v0.3.5:
+        // pitch eased further (0.40 -> 0.22 over 14 m) with the
+        // raised eye / lowered dash so the road dominates.
         let eye = vehicle_visual::eye_point(game.stage.vehicle);
         let eye_world = car + fwd * eye.x + Vec3::Y * eye.y + right * eye.z;
-        (eye_world, eye_world + fwd * 14.0 - Vec3::Y * 0.40)
+        (eye_world, eye_world + fwd * 14.0 - Vec3::Y * 0.22)
     };
     if game.chase_cam {
         let k = (time.delta_secs() * 8.0).min(1.0);
@@ -1772,8 +1778,10 @@ fn is_cockpit_part(name: &str) -> bool {
     // whitelist keeps the dashboard, instrument cluster, steering assembly,
     // console/floor, pedals, door cards and bonnet, while hiding the roof,
     // pillars, glass, seats and exterior panels that would block the road.
+    // v0.3.5: the GLB dash is hidden in first person too -- the
+    // procedural lowered dash replaces it (the GLB dash sat high
+    // and the modeled wheel looked half-submerged in it).
     name == "BodyUnderside"
-        || name.starts_with("InteriorDash")
         // Steering column shroud only: the GLB wheel itself is the
         // plain "donut" replaced by the procedural sport wheel in
         // first person (it still shows in chase view, see below).

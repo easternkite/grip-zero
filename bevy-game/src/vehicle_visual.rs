@@ -40,19 +40,24 @@ pub struct VisualWheel {
 #[derive(Component)]
 pub struct TrailerRoot;
 
-/// Driver eye point in car space per vehicle. v0.3.2: raised
-/// 0.04-0.05 m on every vehicle as part of the cockpit reframing
-/// (see `cockpit_layout`): the wheel rim used to sit at eye level
-/// and block the road vanishing area.
+/// First-person vertical FOV (degrees). v0.3.5: 58 -> 65 so the
+/// road owns the upper two thirds of the frame with the whole
+/// modeled wheel still inside the bottom edge (Bennett: "아직도
+/// 잠겨있네" + "핸들이 반신욕하고있는게 문제인거같은데").
+pub const COCKPIT_FOV_DEG: f32 = 65.0;
+
+/// Driver eye point in car space per vehicle. v0.3.5: raised a
+/// further 0.05-0.06 m and nudged forward on every vehicle as
+/// part of the open-cockpit reframing (see `cockpit_layout`).
 pub fn eye_point(kind: VehicleKind) -> Vec3 {
     match kind {
-        VehicleKind::SedanRwd => Vec3::new(0.18, 1.08, 0.0),
-        VehicleKind::SuvAwd => Vec3::new(0.28, 1.38, -0.40),
-        VehicleKind::VanFwd => Vec3::new(0.60, 1.49, -0.42),
+        VehicleKind::SedanRwd => Vec3::new(0.22, 1.14, 0.0),
+        VehicleKind::SuvAwd => Vec3::new(0.32, 1.44, -0.40),
+        VehicleKind::VanFwd => Vec3::new(0.64, 1.55, -0.42),
         // Bus/truck drivers sit high and far forward, ahead of / over
         // the front axle.
-        VehicleKind::Bus => Vec3::new(4.55, 2.13, -0.62),
-        VehicleKind::Trailer => Vec3::new(2.52, 2.07, -0.55),
+        VehicleKind::Bus => Vec3::new(4.59, 2.19, -0.62),
+        VehicleKind::Trailer => Vec3::new(2.56, 2.13, -0.55),
     }
 }
 
@@ -60,69 +65,68 @@ pub fn eye_point(kind: VehicleKind) -> Vec3 {
 /// cluster width and dial maxima:
 /// `(wheel_pos, cluster_pos, cluster_w, speed_max_kmh, rpm_max)`.
 ///
-/// v0.3.3: the cluster is recessed flush into the dash. In v0.3.2
-/// its centre sat 0.08-0.25 m ABOVE the dash top, so the binnacle
-/// box protruded into the windshield and blocked the road
-/// (Bennett: "계기판 왜 위로 튀어나와서 시야방해하냐"). The cluster
-/// top now ends at the dash-top line (see `dash_top`), tilted back
-/// under a low cowl brow that is part of the dash pad, and the
-/// dials read through the upper wheel opening like the reference
-/// cockpit art. The touch steering wheel is unchanged.
+/// v0.3.5 open cockpit: the modeled wheel moves forward and up
+/// (and shrinks slightly, column more upright) so the WHOLE rim,
+/// hub and spokes sit inside the frame above the lowered dash
+/// pad instead of half-submerged in it; the cluster rises with
+/// it so the dials read through the upper wheel opening on
+/// every vehicle (SUV/bus/trailer dials were hidden behind the
+/// wheel/dash before), its top staying at/below the rim-top
+/// sightline so it does not block the road. The touch steering
+/// wheel is unchanged.
 pub fn cockpit_layout(kind: VehicleKind) -> (Vec3, Vec3, f32, f32, f32) {
     let eye = eye_point(kind);
     let driver_z = eye.z;
     match kind {
         VehicleKind::SedanRwd => (
-            Vec3::new(eye.x + 0.60, eye.y - 0.285, driver_z),
-            Vec3::new(0.98, 0.890, driver_z),
-            0.46,
+            Vec3::new(eye.x + 0.72, eye.y - 0.27, driver_z),
+            Vec3::new(1.08, 0.925, driver_z),
+            0.50,
             260.0,
             7_000.0,
         ),
         VehicleKind::SuvAwd => (
-            Vec3::new(eye.x + 0.60, eye.y - 0.30, driver_z),
-            // v0.3.4: cluster lowered with the dash pad (1.04 ->
-            // 0.98) so the whole dash/cluster band drops out of
-            // the road sightline; dials still read over the hub.
-            Vec3::new(1.02, 0.990, driver_z),
-            0.44,
+            Vec3::new(eye.x + 0.78, eye.y - 0.29, driver_z),
+            Vec3::new(1.18, 1.225, driver_z),
+            0.50,
             240.0,
             6_800.0,
         ),
         VehicleKind::VanFwd => (
-            Vec3::new(eye.x + 0.62, eye.y - 0.31, driver_z),
-            Vec3::new(1.18, 1.120, driver_z),
-            0.44,
+            Vec3::new(eye.x + 0.80, eye.y - 0.30, driver_z),
+            Vec3::new(1.48, 1.330, driver_z),
+            0.50,
             200.0,
             5_200.0,
         ),
         VehicleKind::Bus => (
-            Vec3::new(eye.x + 0.70, eye.y - 0.36, driver_z),
-            Vec3::new(5.18, 1.695, driver_z),
-            0.50,
+            Vec3::new(eye.x + 0.88, eye.y - 0.32, driver_z),
+            Vec3::new(5.52, 1.915, driver_z),
+            0.56,
             140.0,
             2_600.0,
         ),
         VehicleKind::Trailer => (
-            Vec3::new(eye.x + 0.66, eye.y - 0.33, driver_z),
-            Vec3::new(3.08, 1.645, driver_z),
-            0.48,
+            Vec3::new(eye.x + 0.92, eye.y - 0.34, driver_z),
+            Vec3::new(3.52, 1.875, driver_z),
+            0.54,
             140.0,
             2_500.0,
         ),
     }
 }
 
-/// Dash-pad front-top edge per vehicle `(x, y)` in car space: the
-/// sightline the cluster must not protrude above (v0.3.3).
+/// Dash-pad front-top edge per vehicle `(x, y)` in car space.
+/// v0.3.5: lowered 0.09-0.18 m on every vehicle so the dash
+/// line sits in the bottom quarter of the frame.
 #[allow(dead_code)]
 pub fn dash_top(kind: VehicleKind) -> (f32, f32) {
     match kind {
-        VehicleKind::SedanRwd => (1.42, 0.915),
-        VehicleKind::SuvAwd => (1.52, 1.010),
-        VehicleKind::VanFwd => (1.68, 1.160),
-        VehicleKind::Bus => (5.64, 1.730),
-        VehicleKind::Trailer => (3.60, 1.670),
+        VehicleKind::SedanRwd => (1.46, 0.735),
+        VehicleKind::SuvAwd => (1.56, 0.990),
+        VehicleKind::VanFwd => (1.74, 1.080),
+        VehicleKind::Bus => (5.72, 1.680),
+        VehicleKind::Trailer => (3.66, 1.595),
     }
 }
 
@@ -345,12 +349,15 @@ fn mirrors(
     half_w: f32,
     arm: f32,
 ) {
+    // Exterior only (v0.3.5): the cabin spawns its own slimmer
+    // mirrors pushed to the frame edges; these big housings used
+    // to block both sides of the first-person view.
     for side in [-1.0f32, 1.0] {
-        bx(parent, meshes, Vec3::new(0.05, 0.05, arm),
+        bx_ext(parent, meshes, Vec3::new(0.05, 0.05, arm),
            Vec3::new(x, y + 0.10, side * (half_w + arm * 0.5)), pal.trim.clone());
-        bx(parent, meshes, Vec3::new(0.07, 0.34, 0.16),
+        bx_ext(parent, meshes, Vec3::new(0.07, 0.34, 0.16),
            Vec3::new(x, y, side * (half_w + arm)), pal.trim.clone());
-        bx(parent, meshes, Vec3::new(0.02, 0.30, 0.13),
+        bx_ext(parent, meshes, Vec3::new(0.02, 0.30, 0.13),
            Vec3::new(x - 0.045, y, side * (half_w + arm)), pal.glass.clone());
     }
 }
@@ -640,7 +647,6 @@ pub fn spawn_trailer(
 /// is unchanged; emissive is kept low so ACES does not blow out.
 #[derive(Clone)]
 struct CabinMats {
-    headliner: Handle<StandardMaterial>,
     leather: Handle<StandardMaterial>,
     leather_dark: Handle<StandardMaterial>,
     carbon: Handle<StandardMaterial>,
@@ -700,7 +706,6 @@ fn cabin_mats(
             ..default()
         })
     };
-    let headliner = leather_mat(materials, Color::linear_rgb(1.35, 1.35, 1.42), 0.98);
     let leather = leather_mat(materials, Color::srgb(0.62, 0.62, 0.68), 0.82);
     let leather_dark = leather_mat(materials, Color::srgb(0.38, 0.38, 0.43), 0.9);
     let mut mat = |base: Color, roughness: f32, metallic: f32, emissive: LinearRgba| {
@@ -734,7 +739,6 @@ fn cabin_mats(
         ),
     };
     CabinMats {
-        headliner,
         leather,
         leather_dark,
         carbon: mat(Color::srgb(0.045, 0.048, 0.058), 0.38, 0.55, LinearRgba::rgb(0.008, 0.008, 0.012)),
@@ -888,7 +892,7 @@ pub fn cockpit_wheel_tilt(kind: VehicleKind) -> f32 {
 fn wheel_style(kind: VehicleKind) -> WheelStyle {
     match kind {
         VehicleKind::SedanRwd => WheelStyle {
-            radius: 0.170,
+            radius: 0.160,
             rim_tube: 0.0215,
             flat_bottom: 0.76,
             spokes: 3,
@@ -896,10 +900,10 @@ fn wheel_style(kind: VehicleKind) -> WheelStyle {
             buttons: true,
             stitching: true,
             carbon_top: true,
-            tilt: -0.30,
+            tilt: -0.20,
         },
         VehicleKind::SuvAwd => WheelStyle {
-            radius: 0.190,
+            radius: 0.172,
             rim_tube: 0.026,
             flat_bottom: 0.88,
             spokes: 3,
@@ -907,10 +911,10 @@ fn wheel_style(kind: VehicleKind) -> WheelStyle {
             buttons: true,
             stitching: true,
             carbon_top: false,
-            tilt: -0.34,
+            tilt: -0.22,
         },
         VehicleKind::VanFwd => WheelStyle {
-            radius: 0.195,
+            radius: 0.178,
             rim_tube: 0.024,
             flat_bottom: 0.92,
             spokes: 3,
@@ -918,21 +922,21 @@ fn wheel_style(kind: VehicleKind) -> WheelStyle {
             buttons: true,
             stitching: false,
             carbon_top: false,
-            tilt: -0.38,
+            tilt: -0.24,
         },
         VehicleKind::Bus => WheelStyle {
-            radius: 0.250,
-            rim_tube: 0.0175,
+            radius: 0.190,
+            rim_tube: 0.0160,
             flat_bottom: 1.0,
             spokes: 2,
             paddles: false,
             buttons: false,
             stitching: false,
             carbon_top: false,
-            tilt: -0.52,
+            tilt: -0.30,
         },
         VehicleKind::Trailer => WheelStyle {
-            radius: 0.230,
+            radius: 0.200,
             rim_tube: 0.023,
             flat_bottom: 0.96,
             spokes: 2,
@@ -940,7 +944,7 @@ fn wheel_style(kind: VehicleKind) -> WheelStyle {
             buttons: true,
             stitching: true,
             carbon_top: false,
-            tilt: -0.46,
+            tilt: -0.28,
         },
     }
 }
@@ -1359,37 +1363,42 @@ fn spawn_cluster(
 /// seat z or None)`. Split out of `spawn_cabin` so the framing
 /// tests can assert sightlines against the real numbers.
 pub fn cabin_dims(kind: VehicleKind) -> (f32, f32, f32, f32, f32, f32, Option<f32>) {
+    // v0.3.5 open cockpit (Bennett: "아직도 잠겨있네"): the
+    // headliner/header/visor/rear-view-mirror are no longer
+    // spawned at all (see spawn_cabin), the dash pad drops
+    // 0.11-0.18 m, and roof_y/header_x now only set where the
+    // slim A-pillars exit the top of the frame -- raised and
+    // pushed forward so no band crosses the windshield.
     match kind {
-        VehicleKind::SedanRwd => (1.20, 0.885, 0.80, 1.40, 1.12, 0.40, Some(0.44)),
-        // v0.3.4 SUV sightline: the v0.3.3 screenshot had the
-        // headliner eating the top ~18% of the 19.5:9 frame and
-        // the dash top at ~68% height, leaving a letterbox slit
-        // of windshield. Roof 1.70 -> 1.78 and header forward
-        // 1.24 -> 1.32 lift the header sightline from ~15 deg to
-        // ~18 deg above the eye; dash pad 1.04 -> 0.98 drops the
-        // dash-top sightline ~2.5 deg. Eye, wheel and touch
-        // controls are unchanged; other vehicles are untouched.
-        VehicleKind::SuvAwd => (1.30, 0.98, 0.90, 1.78, 1.32, 0.22, Some(0.42)),
-        VehicleKind::VanFwd => (1.46, 1.13, 0.92, 1.82, 1.38, 0.24, Some(0.44)),
-        VehicleKind::Bus => (5.42, 1.70, 1.18, 2.86, 5.60, 0.34, None),
-        VehicleKind::Trailer => (3.38, 1.64, 1.16, 2.92, 3.52, 0.28, Some(0.48)),
+        VehicleKind::SedanRwd => (1.24, 0.710, 0.80, 1.95, 0.77, 0.40, Some(0.44)),
+        VehicleKind::SuvAwd => (1.34, 0.965, 0.90, 2.32, 0.87, 0.22, Some(0.42)),
+        VehicleKind::VanFwd => (1.52, 1.055, 0.92, 2.38, 1.19, 0.24, Some(0.44)),
+        VehicleKind::Bus => (5.50, 1.655, 1.18, 3.35, 5.14, 0.34, None),
+        VehicleKind::Trailer => (3.44, 1.570, 1.16, 3.40, 3.11, 0.28, Some(0.48)),
     }
 }
 
-/// First-person cabin dressing per vehicle: roof/headliner, pillars,
-/// visors, mirrors, door cards, seats, console, dash with the
-/// recessed live instrument cluster and the detailed procedural
-/// steering wheel. Visible only in first person.
+/// A-pillar placement per vehicle: `(base_x, |z|, section_z)`.
+/// v0.3.5: slim section pushed outside the cabin half width to
+/// the extreme frame edges on every vehicle.
+pub fn a_pillar(kind: VehicleKind) -> (f32, f32, f32) {
+    let (dash_x, _dash_y, half_w, ..) = cabin_dims(kind);
+    (dash_x + 0.22, half_w + 0.10, 0.028)
+}
+
+/// First-person cabin dressing per vehicle: slim A-pillars,
+/// mirrors, door cards, seats, console, lowered dash with the
+/// live instrument cluster and the detailed procedural steering
+/// wheel. Visible only in first person.
 ///
-/// v0.3.3 proportions (Bennett: cluster protruding into the view,
-/// SUV cabin wrong): the header beam moved forward/up and thinned
-/// so it no longer eats the top quarter of the frame, A-pillars
-/// slimmed to real section and raked from dash corner to header,
-/// door sill at dash height, passenger seat + console fill the
-/// right side, and the dash is a two-tier pad/face with stitching,
-/// chrome + ambient strips, vents and a flush centre stack. SUV
-/// dash top 1.07 m / roof 1.70 m with the eye at 1.38 m matches a
-/// real mid-size SUV seating position.
+/// v0.3.5 (Bennett: "아직도 잠겨있네", wheel "반신욕"): NO
+/// headliner, header beam, sun visors, rear-view mirror, window
+/// rails or B-pillars are spawned -- the top of the frame is
+/// open road/sky on every vehicle, like the reference cockpit
+/// art where the road owns the upper two thirds. The dash pad
+/// drops, the eye rises, FOV widens to 65 degrees, A-pillars
+/// slim to 0.028 m at the body edge, and the modeled wheel
+/// moves forward/up so its whole rim clears the dash.
 pub fn spawn_cabin(
     commands: &mut Commands,
     scene_root: Entity,
@@ -1409,40 +1418,9 @@ pub fn spawn_cabin(
         .spawn((ChildOf(scene_root), CabinRoot, Transform::default(), Visibility::Hidden))
         .with_children(|parent| {
 
-            // Roof panel / headliner from the header rearward, thin
-            // header beam at the top of the windshield.
-            let roof_len = (header_x - eye.x) + 1.7;
-            cbox_rot(parent, meshes, 
-                Vec3::new(roof_len, 0.035, half_w * 2.0 - 0.02),
-                Vec3::new(header_x - roof_len * 0.5 + 0.06, roof_y + 0.01, 0.0),
-                0.0,
-                mats.headliner.clone(),
-            );
-            cbox_rot(parent, meshes, 
-                Vec3::new(0.10, 0.055, half_w * 2.0 - 0.04),
-                Vec3::new(header_x, roof_y - 0.03, 0.0),
-                0.0,
-                mats.headliner.clone(),
-            );
-            // Overhead console + rear-view mirror on a short stem.
-            cbox_rot(parent, meshes, 
-                Vec3::new(0.24, 0.035, 0.30),
-                Vec3::new(header_x - 0.16, roof_y - 0.045, screen_z - 0.28),
-                0.0,
-                mats.leather_dark.clone(),
-            );
-            cbox_rot(parent, meshes, 
-                Vec3::new(0.020, 0.055, 0.22),
-                Vec3::new(header_x - 0.05, roof_y - 0.155, screen_z - 0.28),
-                0.0,
-                mats.mirror.clone(),
-            );
-            cbox_rot(parent, meshes, 
-                Vec3::new(0.025, 0.07, 0.035),
-                Vec3::new(header_x - 0.03, roof_y - 0.09, screen_z - 0.28),
-                0.0,
-                mats.leather_dark.clone(),
-            );
+            // v0.3.5: no roof panel, headliner, header beam,
+            // overhead console or rear-view mirror -- nothing
+            // crosses the top of the windshield.
 
             // Two-tier dash: sloped soft-touch pad (front edge low),
             // recessed face, knee bolster, floor.
@@ -1581,34 +1559,19 @@ pub fn spawn_cabin(
             );
 
             for side in [-1.0f32, 1.0] {
-                // A-pillar: slim section raked from the dash corner
-                // up to the header. v0.3.4 SUV: slimmer section,
-                // pushed to the body edge, and raked from the
-                // windshield base (dash front) instead of standing
-                // vertical beside the driver -- the v0.3.3 pillars
-                // were thick vertical bars in the sightline.
-                let (pillar_base_x, pillar_z, pillar_section) =
-                    if kind == VehicleKind::SuvAwd {
-                        (dash_x + 0.16, half_w - 0.02, Vec3::new(0.030, 1.0, 0.034))
-                    } else {
-                        (dash_x - 0.04, half_w - 0.04, Vec3::new(0.045, 1.0, 0.050))
-                    };
+                // A-pillar: slim section raked from the dash
+                // front corner up/out of the top of the frame
+                // (v0.3.5, all vehicles). No sun visor.
+                let (pillar_base_x, pillar_z, pillar_section_z) = a_pillar(kind);
                 let a = Vec3::new(pillar_base_x, dash_y + 0.02, side * pillar_z);
-                let top = Vec3::new(header_x, roof_y - 0.04, side * pillar_z);
+                let top = Vec3::new(header_x, roof_y, side * pillar_z);
                 let d = top - a;
                 let len = d.length();
                 cbox_rot(parent, meshes,
-                    Vec3::new(pillar_section.x, len, pillar_section.z),
+                    Vec3::new(0.026, len, pillar_section_z),
                     (a + top) * 0.5,
                     -(d.x / len).asin(),
                     mats.leather.clone(),
-                );
-                // Sun visor tucked against the header.
-                cbox_rot(parent, meshes, 
-                    Vec3::new(0.18, 0.012, 0.36),
-                    Vec3::new(header_x - 0.14, roof_y - 0.075, side * half_w * 0.48),
-                    -0.18,
-                    mats.headliner.clone(),
                 );
                 // Door card with sill at dash height, armrest,
                 // chrome pull, speaker, window rail and B-pillar.
@@ -1652,36 +1615,24 @@ pub fn spawn_cabin(
                     ))
                     .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
                 ));
-                cbox_rot(parent, meshes, 
-                    Vec3::new(1.65, 0.05, 0.055),
-                    Vec3::new(eye.x - 0.05, roof_y - 0.09, side * (half_w - 0.03)),
-                    0.0,
-                    mats.leather.clone(),
-                );
-                cbox_rot(parent, meshes, 
-                    Vec3::new(0.07, roof_y - dash_y + 0.15, 0.06),
-                    Vec3::new(eye.x - 0.74, (dash_y + roof_y) * 0.5 - 0.02, side * (half_w - 0.02)),
-                    0.0,
-                    mats.leather.clone(),
-                );
                 // Side mirror on a short arm at the A-pillar base;
                 // bus gets the tall truck mirror.
-                let (mh, my) = if bus { (0.26, dash_y + 0.46) } else { (0.10, dash_y + 0.12) };
-                cbox_rot(parent, meshes, 
-                    Vec3::new(0.035, 0.03, 0.10),
-                    Vec3::new(dash_x - 0.06, my + mh * 0.4, side * (half_w + 0.02)),
+                let (mh, my) = if bus { (0.22, dash_y + 0.34) } else { (0.09, dash_y + 0.10) };
+                cbox_rot(parent, meshes,
+                    Vec3::new(0.035, 0.03, 0.12),
+                    Vec3::new(dash_x + 0.02, my + mh * 0.4, side * (half_w + 0.08)),
                     0.0,
                     mats.leather_dark.clone(),
                 );
-                cbox_rot(parent, meshes, 
-                    Vec3::new(0.045, mh, 0.16),
-                    Vec3::new(dash_x - 0.04, my, side * (half_w + 0.08)),
+                cbox_rot(parent, meshes,
+                    Vec3::new(0.045, mh, 0.14),
+                    Vec3::new(dash_x + 0.04, my, side * (half_w + 0.15)),
                     0.0,
                     mats.leather_dark.clone(),
                 );
-                cbox_rot(parent, meshes, 
-                    Vec3::new(0.015, mh - 0.02, 0.14),
-                    Vec3::new(dash_x - 0.07, my, side * (half_w + 0.08)),
+                cbox_rot(parent, meshes,
+                    Vec3::new(0.015, mh - 0.02, 0.12),
+                    Vec3::new(dash_x + 0.01, my, side * (half_w + 0.15)),
                     0.0,
                     mats.mirror.clone(),
                 );
@@ -1705,7 +1656,7 @@ pub fn spawn_cabin(
                 );
                 cbox_rot(parent, meshes, 
                     Vec3::new(0.11, 0.16, 0.26),
-                    Vec3::new(eye.x - 0.38, dash_y + 0.25, sz),
+                    Vec3::new(eye.x - 0.38, dash_y + 0.16, sz),
                     0.16,
                     mats.leather_dark.clone(),
                 );
@@ -1788,12 +1739,23 @@ pub fn spawn_cabin(
                 }
             }
 
+            // Cluster pedestal: fills the bay between the lowered
+            // dash pad and the raised cluster so it reads as a
+            // binnacle housing, not a floating panel.
+            cbox(
+                parent,
+                meshes,
+                Vec3::new(0.20, (cluster_pos.y - dash_y + 0.10).max(0.08), cluster_w * 0.72),
+                Vec3::new(cluster_pos.x + 0.04, (cluster_pos.y + dash_y) * 0.5 - 0.03, driver_z),
+                Quat::IDENTITY,
+                mats.leather_dark.clone(),
+            );
             // Column shroud from dash to wheel centre.
             cbox(
                 parent,
                 meshes,
-                Vec3::new(0.40, 0.075, 0.14),
-                Vec3::new(wheel_pos.x + 0.22, wheel_pos.y - 0.01, driver_z),
+                Vec3::new(0.55, 0.075, 0.14),
+                Vec3::new(wheel_pos.x + 0.26, wheel_pos.y - 0.01, driver_z),
                 Quat::from_rotation_z(wheel_style(kind).tilt),
                 mats.leather_dark.clone(),
             );
@@ -1830,32 +1792,30 @@ mod cockpit_framing_tests {
             // Top of the tilted rim: centre + rotated (0, r).
             let rim_top = Vec3::new(wheel.x - r * tilt.sin(), wheel.y + r * tilt.cos(), wheel.z);
             let rim_deg = below_eye_deg(kind, rim_top);
-            // ~10-11 deg by design; must stay well below the eye line
-            // (pre-v0.3.2 it was ~0 deg, bus above eye level) without
-            // sinking behind the dash/touch controls.
-            assert!((8.0..=13.0).contains(&rim_deg), "{kind:?} rim top {rim_deg} deg");
-            // Hub stays in frame (58 deg vertical FOV, ~1.6 deg pitch).
+            // v0.3.5: 7-10 deg below the eye line (was 8-13 in a
+            // narrower 58 deg FOV): road vanishing area clear,
+            // wheel still high enough to read as a wheel.
+            assert!((6.5..=10.5).contains(&rim_deg), "{kind:?} rim top {rim_deg} deg");
+            // Hub in frame (65 deg vertical FOV, ~0.9 deg pitch).
             let hub_deg = below_eye_deg(kind, wheel);
-            assert!(hub_deg < 28.0, "{kind:?} hub {hub_deg} deg");
-            // v0.3.3: cluster top (panel + cowl brow) must not
-            // protrude above the dash-top sightline, and the dials
-            // read through the wheel opening (centre below the rim
-            // top, not sunk behind the hub/lower rim).
+            assert!(hub_deg < 24.0, "{kind:?} hub {hub_deg} deg");
+            // Cluster top stays at/below the rim-top sightline so
+            // it never blocks the road, and the dials read through
+            // the upper wheel opening (centre between rim top and
+            // hub) on EVERY vehicle.
             let cluster_top = Vec3::new(
                 cluster.x,
                 cluster.y + cluster_w * 0.34 * 0.5 + 0.02,
                 cluster.z,
             );
-            let (dash_front_x, dash_top_y) = dash_top(kind);
-            let dash_deg = below_eye_deg(kind, Vec3::new(dash_front_x, dash_top_y, cluster.z));
             let top_deg = below_eye_deg(kind, cluster_top);
             assert!(
-                top_deg > dash_deg - 2.0,
-                "{kind:?} cluster top {top_deg} deg vs dash sightline {dash_deg} deg"
+                top_deg > rim_deg - 1.5,
+                "{kind:?} cluster top {top_deg} deg vs rim top {rim_deg} deg"
             );
             let cluster_deg = below_eye_deg(kind, cluster);
             assert!(
-                cluster_deg > rim_deg && cluster_deg < hub_deg + 11.0,
+                cluster_deg > rim_deg + 3.0 && cluster_deg < hub_deg + 1.0,
                 "{kind:?} cluster {cluster_deg} rim {rim_deg} hub {hub_deg}"
             );
             assert!(cluster_w > 0.3 && cluster_w < 0.7, "{kind:?} cluster width {cluster_w}");
@@ -1863,29 +1823,78 @@ mod cockpit_framing_tests {
     }
 
     #[test]
-    fn suv_windshield_band_is_open() {
-        // v0.3.4: v0.3.3 SUV header bottom sat ~15.3 deg above
-        // the eye and the dash top ~14.0 deg below it, a ~29 deg
-        // windshield band in a 58 deg FOV (headliner top ~18% of
-        // the 19.5:9 frame, dash at ~68% height). The raised
-        // roof/header and lowered dash must widen the band.
-        let kind = VehicleKind::SuvAwd;
-        let eye = eye_point(kind);
-        let (_dash_x, _dash_y, _half_w, roof_y, header_x, _screen_z, _seat_z) =
-            cabin_dims(kind);
-        // Header beam: centre roof_y - 0.03, height 0.055.
-        let header_bottom = roof_y - 0.03 - 0.0275;
-        let header_deg = ((header_bottom - eye.y) / (header_x - eye.x))
-            .atan()
-            .to_degrees();
-        assert!(header_deg >= 17.5, "SUV header {header_deg} deg above eye");
-        let (dash_front_x, dash_top_y) = dash_top(kind);
-        let dash_deg = below_eye_deg(kind, Vec3::new(dash_front_x, dash_top_y, eye.z));
-        assert!(dash_deg >= 16.0, "SUV dash top {dash_deg} deg below eye");
-        assert!(
-            header_deg + dash_deg >= 34.0,
-            "SUV windshield band {} deg",
-            header_deg + dash_deg
-        );
+    fn whole_wheel_clears_the_dash() {
+        // v0.3.5 (Bennett: "핸들이 반신욕"): the rim bottom must
+        // be inside the frame AND at/above the dash-pad top, so
+        // the whole rim + hub + spokes are visible, not sunk
+        // into the dash. Flat-bottom squash per wheel style.
+        for kind in KINDS {
+            let (wheel, ..) = cockpit_layout(kind);
+            let style = wheel_style(kind);
+            let r_bot = style.radius * style.flat_bottom;
+            let rim_bottom = Vec3::new(
+                wheel.x + r_bot * style.tilt.sin(),
+                wheel.y - r_bot * style.tilt.cos(),
+                wheel.z,
+            );
+            let bot_deg = below_eye_deg(kind, rim_bottom);
+            // Frame bottom is ~33.4 deg below the eye line
+            // (65 deg FOV, ~0.9 deg down-pitch): keep margin.
+            assert!(bot_deg <= 32.0, "{kind:?} rim bottom {bot_deg} deg");
+            let (_dash_x, dash_y, ..) = cabin_dims(kind);
+            assert!(
+                rim_bottom.y >= dash_y - 0.01,
+                "{kind:?} rim bottom y {} vs dash pad top {}",
+                rim_bottom.y,
+                dash_y + 0.03
+            );
+            // Column tilt toward the driver, spokes level at 0:
+            // upright-ish rake, never the old bus-like -0.52.
+            assert!(
+                (-0.32..=-0.15).contains(&style.tilt),
+                "{kind:?} tilt {}",
+                style.tilt
+            );
+        }
+    }
+
+    #[test]
+    fn windshield_band_is_open_on_every_vehicle() {
+        // v0.3.5: no headliner/header is spawned; roof_y/header_x
+        // only set where the slim A-pillars exit the frame. The
+        // header sightline must be at/above the frame top
+        // (~31.6 deg above the eye line at 65 deg FOV) and the
+        // lowered dash top at least 17.5 deg below it, for a
+        // windshield band of 50+ deg (v0.3.4 SUV threshold was
+        // 34 deg, sedan was ~23 deg).
+        for kind in KINDS {
+            let eye = eye_point(kind);
+            let (_dash_x, _dash_y, _half_w, roof_y, header_x, _screen_z, _seat_z) =
+                cabin_dims(kind);
+            let header_deg = ((roof_y - 0.0575 - eye.y) / (header_x - eye.x))
+                .atan()
+                .to_degrees();
+            assert!(header_deg >= 32.0, "{kind:?} header {header_deg} deg above eye");
+            let (dash_front_x, dash_top_y) = dash_top(kind);
+            let dash_deg = below_eye_deg(kind, Vec3::new(dash_front_x, dash_top_y, eye.z));
+            assert!(dash_deg >= 17.5, "{kind:?} dash top {dash_deg} deg below eye");
+            assert!(
+                header_deg + dash_deg >= 50.0,
+                "{kind:?} windshield band {} deg",
+                header_deg + dash_deg
+            );
+            // A-pillars: slim section outside the cabin half
+            // width, base far enough out that the driver-side
+            // pillar sits at the frame edge.
+            let (base_x, pillar_z, section_z) = a_pillar(kind);
+            let (_dx, _dy, half_w, ..) = cabin_dims(kind);
+            assert!(section_z <= 0.030, "{kind:?} pillar section {section_z}");
+            assert!(pillar_z >= half_w + 0.04, "{kind:?} pillar z {pillar_z}");
+            let left_deg = ((pillar_z + eye.z).abs() / (base_x - eye.x))
+                .atan()
+                .to_degrees();
+            assert!(left_deg >= 23.0, "{kind:?} left pillar {left_deg} deg off-axis");
+        }
+        assert!(COCKPIT_FOV_DEG >= 64.0, "cockpit FOV {COCKPIT_FOV_DEG}");
     }
 }
