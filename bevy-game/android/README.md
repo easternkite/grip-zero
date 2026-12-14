@@ -20,3 +20,20 @@
 Requirements: cargo-ndk, `aarch64-linux-android` Rust target, Android
 SDK platform 35 + build-tools + NDK (`ANDROID_HOME` defaults to
 `~/Library/Android/sdk`).
+
+## Renderer backend selection (v0.3.4)
+
+Android was Vulkan-only before v0.3.4 (Bevy/wgpu does not
+compile the GLES backend in by default), which black-screened
+old GPUs such as the Galaxy S10+ (Mali-G76, Vulkan 1.1). The
+APK now also compiles the GLES backend (`bevy_render/gles` in
+`Cargo.toml`). At startup `main.rs` probes the Vulkan adapter:
+modern phones keep the Vulkan profile (GL as automatic
+fallback), while Bifrost Mali (G51/G52/G71/G72/G76, driver
+< r48), Adreno <= 640, storage-buffer-starved adapters, or
+devices with no Vulkan adapter run the GLES 3.0 downlevel
+profile (`downlevel_webgl2_defaults` limits, no optional
+features -- the same path as the WebGL2 build). The chosen
+profile is logged as `grip-zero: render profile ...` (logcat).
+`GripZeroLauncherActivity` shows a Korean unsupported-device
+message on pre-GLES-3.0 hardware instead of a black screen.

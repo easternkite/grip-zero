@@ -19,6 +19,12 @@ use bevy::light::{
 use bevy::input::touch::Touches;
 use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
 use bevy::prelude::*;
+#[cfg_attr(not(target_os = "android"), allow(unused_imports))]
+use bevy::render::settings::{
+    Backends, Gles3MinorVersion, RenderCreation, WgpuFeatures, WgpuLimits, WgpuSettings,
+    WgpuSettingsPriority,
+};
+use bevy::render::RenderPlugin;
 use bevy::window::{PresentMode, PrimaryWindow};
 use std::collections::{HashMap, HashSet};
 use physics::*;
@@ -301,10 +307,249 @@ struct MainCamera;
 #[derive(Component)]
 struct CarBody;
 
+
+/// Android render-backend profile (v0.3.4, Galaxy S10+ fix).
+///
+/// Root cause on Bennett's Galaxy S10+ (SM-G975N, Android 12,
+/// Exynos 9820 / Mali-G76, Vulkan 1.1, Mali driver r32/r38 class):
+/// the game was Vulkan-only. Bevy/wgpu does not compile the GLES
+/// backend in by default (`bevy_render` enables vulkan/dx12/metal
+/// only), and `WgpuSettings` defaulted to
+/// `WgpuSettingsPriority::Functionality`, i.e. Bevy requested EVERY
+/// feature and the full limits of the adapter. On a 2019 Mali
+/// Vulkan driver that combination (all-features device + PBR
+/// storage-buffer/compute pipelines + HDR/skybox formats) dies
+/// during renderer/device/pipeline bring-up -- before any UI can
+/// present -- so the phone shows a black screen / crash instead
+/// of the loading screen. minSdk (26) and the arm64 ABI were
+/// never the problem: Android 12 installs and launches fine.
+///
+/// Fix: probe the Vulkan adapter before Bevy creates its device.
+/// Modern phones keep the exact v0.3.3 Vulkan profile (with GL
+/// now compiled in as an automatic fallback if the Vulkan
+/// adapter/surface is unavailable). Old GPUs -- Bifrost Mali
+/// (G51/G52/G71/G72/G76) on a pre-r48 driver, Adreno <= 640, an
+/// adapter with too few storage buffers for PBR, or no Vulkan
+/// adapter at all -- get the GLES 3.0 downlevel profile: the
+/// same `downlevel_webgl2_defaults` limits and uniform-buffer
+/// PBR path the shipping WebGL2 build already exercises, with
+/// the texture-dimension limit raised so a 3040x1440 panel and
+/// the 0.75x render target fit. Thermal profile (60 fps cap,
+/// 0.75 render scale + scaler) and HUD/touch are untouched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+enum RenderProfile {
+    /// v0.3.3 behaviour (desktop/web/iOS, modern Android Vulkan).
+    Standard,
+    /// Android GLES 3.0 downlevel profile for old GPUs.
+    LegacyGles,
+}
+
+/// What the Android pre-flight probe learned about the Vulkan
+/// adapter (kept platform-independent so the decision is unit
+/// tested on the desktop).
+#[derive(Clone, Debug)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct AdapterProbe {
+    name: String,
+    driver_info: String,
+    max_texture_dimension_2d: u32,
+    max_storage_buffers_per_shader_stage: u32,
+}
+
+/// Mali driver release ("v1.r38p1-..." -> 38), same parse Bevy
+/// itself uses to filter old Mali drivers out of GPU
+/// preprocessing (`bevy_render::get_mali_driver_version`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn mali_driver_release(driver_info: &str) -> Option<u32> {
+    let start = driver_info.find("v1.r")? + 4;
+    let rest = &driver_info[start..];
+    let end = rest.find('p')?;
+    rest[..end].parse().ok()
+}
+
+/// GPU model number after a marker, e.g. ("Mali-G76", "Mali-G")
+/// -> 76, ("Adreno (TM) 640", "Adreno") -> 640.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn gpu_model(name: &str, marker: &str) -> Option<u32> {
+    let start = name.find(marker)? + marker.len();
+    let digits: String = name[start..]
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+/// Decide the Android profile from the Vulkan probe. `None`
+/// (no Vulkan adapter) always falls back to GLES.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn android_render_profile(probe: Option<&AdapterProbe>) -> (RenderProfile, &'static str) {
+    let Some(probe) = probe else {
+        return (RenderProfile::LegacyGles, "no Vulkan adapter");
+    };
+    // Bifrost-era Mali (Galaxy S8-S10 / Note8-Note10 class) on an
+    // old driver: Vulkan 1.1 only, and Bevy already distrusts
+    // Mali drivers < r48 for GPU preprocessing. Valhall Mali
+    // (G57/G68/G77/G78/G710...) is not matched by this list.
+    if let Some(model) = gpu_model(&probe.name, "Mali-G") {
+        if matches!(model, 51 | 52 | 71 | 72 | 76)
+            && mali_driver_release(&probe.driver_info).is_none_or(|r| r < 48)
+        {
+            return (RenderProfile::LegacyGles, "old Bifrost Mali Vulkan driver");
+        }
+    }
+    // Snapdragon 845/855-era Adreno: Vulkan 1.1, same risk class.
+    if let Some(model) = gpu_model(&probe.name, "Adreno") {
+        if model <= 640 {
+            return (RenderProfile::LegacyGles, "old Adreno Vulkan driver");
+        }
+    }
+    // Bevy PBR's mesh-view bind group needs several fragment
+    // storage buffers; below that the uniform-buffer downlevel
+    // path (storage buffers = 0) is the one that runs.
+    if probe.max_storage_buffers_per_shader_stage < 5 {
+        return (RenderProfile::LegacyGles, "too few storage buffers for PBR");
+    }
+    (RenderProfile::Standard, "modern Vulkan adapter")
+}
+
+/// GLES 3.0 downlevel limits, with the texture-dimension cap
+/// raised from the WebGL2 default (2048) so phone panels wider
+/// than 2048 px (S10+ 3040, render target 2280 at 0.75x) fit.
+/// Clamped to what the probed GPU reports, floor 4096 (the
+/// GLES 3.1 guaranteed minimum; every GLES3 phone in scope
+/// reports at least that).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn legacy_gles_limits(probe: Option<&AdapterProbe>) -> WgpuLimits {
+    let texture_dim = probe
+        .map(|p| p.max_texture_dimension_2d.clamp(4096, 8192))
+        .unwrap_or(4096);
+    WgpuLimits {
+        max_texture_dimension_1d: texture_dim,
+        max_texture_dimension_2d: texture_dim,
+        ..WgpuLimits::downlevel_webgl2_defaults()
+    }
+}
+
+/// Probe the Vulkan adapter (Android only). Enumerating adapters
+/// loads the Vulkan driver but creates no surface/device, so it
+/// cannot disturb the window Bevy is about to create; the probe
+/// instance is dropped before the app starts.
+#[cfg(target_os = "android")]
+fn probe_vulkan_adapter() -> Option<AdapterProbe> {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Wake};
+    struct Park;
+    impl Wake for Park {
+        fn wake(self: std::sync::Arc<Self>) {}
+    }
+    // wgpu's native enumerate_adapters future resolves without
+    // an executor; poll it to completion with a no-op waker.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let waker = std::task::Waker::from(std::sync::Arc::new(Park));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapters = block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    let adapter = adapters.into_iter().next()?;
+    let info = adapter.get_info();
+    let limits = adapter.limits();
+    eprintln!(
+        "grip-zero: Vulkan probe: {} driver={} driver_info={} max_texture_2d={} max_storage_buffers={}",
+        info.name,
+        info.driver,
+        info.driver_info,
+        limits.max_texture_dimension_2d,
+        limits.max_storage_buffers_per_shader_stage
+    );
+    Some(AdapterProbe {
+        name: info.name,
+        driver_info: info.driver_info,
+        max_texture_dimension_2d: limits.max_texture_dimension_2d,
+        max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
+    })
+}
+
+/// Build the RenderPlugin for this device. Non-Android keeps
+/// Bevy's defaults exactly; Android probes and picks Vulkan
+/// (standard) or GLES 3.0 downlevel (legacy). The
+/// GRIP_ZERO_RENDER_BACKEND=gles|vulkan env override exists for
+/// desktop-side testing of the decision path.
+fn render_plugin() -> RenderPlugin {
+    #[cfg(target_os = "android")]
+    {
+        let probe = probe_vulkan_adapter();
+        let (mut profile, reason) = android_render_profile(probe.as_ref());
+        match std::env::var("GRIP_ZERO_RENDER_BACKEND").as_deref() {
+            Ok("gles") => profile = RenderProfile::LegacyGles,
+            Ok("vulkan") => profile = RenderProfile::Standard,
+            _ => {}
+        }
+        eprintln!("grip-zero: render profile {profile:?} ({reason})");
+        let settings = match profile {
+            RenderProfile::Standard => WgpuSettings {
+                // Vulkan first (wgpu sorts the integrated Vulkan
+                // adapter ahead of the GL "Other" adapter); GL is
+                // only the automatic fallback if Vulkan adapter/
+                // surface creation is unavailable on the device.
+                backends: Some(Backends::VULKAN | Backends::GL),
+                ..default()
+            },
+            RenderProfile::LegacyGles => {
+                let limits = legacy_gles_limits(probe.as_ref());
+                WgpuSettings {
+                    backends: Some(Backends::GL),
+                    priority: WgpuSettingsPriority::WebGL2,
+                    // No optional features: the downlevel PBR
+                    // path must not enable anything the old
+                    // driver only pretends to support. (The
+                    // default TEXTURE_ADAPTER_SPECIFIC_FORMAT_
+                    // FEATURES force-enable is part of what we
+                    // are avoiding on these drivers.)
+                    features: WgpuFeatures::empty(),
+                    limits: limits.clone(),
+                    constrained_limits: Some(limits),
+                    // ES 3.0 context: exactly the WebGL2 feature
+                    // set the shipping web build runs on, no
+                    // GLES 3.1 compute/storage paths.
+                    gles3_minor_version: Gles3MinorVersion::Version0,
+                    ..default()
+                }
+            }
+        };
+        RenderPlugin {
+            render_creation: RenderCreation::Automatic(Box::new(settings)),
+            ..default()
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        RenderPlugin::default()
+    }
+}
+
 #[bevy_main]
 fn main() {
+    // Log panics to stderr (logcat on Android) before dying, so
+    // a device-specific renderer failure leaves evidence instead
+    // of a silent black screen.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("grip-zero: panic: {info}");
+    }));
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
+        .add_plugins(DefaultPlugins.set(render_plugin()).set(WindowPlugin {
             primary_window: Some(Window {
                 title: "GRIP ZERO - Bevy PBR".into(),
                 resolution: (1280, 800).into(),
@@ -3565,5 +3810,67 @@ mod responsive_ui_tests {
             let old_wheel = Layout::compute(w, h).wheel.width();
             assert!((new_wheel - old_wheel).abs() < 1.0, "{w}x{h}: {new_wheel} vs {old_wheel}");
         }
+    }
+}
+
+#[cfg(test)]
+mod render_profile_tests {
+    use super::*;
+
+    fn probe(name: &str, driver_info: &str, storage_buffers: u32) -> AdapterProbe {
+        AdapterProbe {
+            name: name.into(),
+            driver_info: driver_info.into(),
+            max_texture_dimension_2d: 8192,
+            max_storage_buffers_per_shader_stage: storage_buffers,
+        }
+    }
+
+    #[test]
+    fn galaxy_s10_plus_mali_g76_gets_gles_downlevel() {
+        // SM-G975N: Mali-G76, stock driver r32/r38 class.
+        for driver in ["v1.r32p1-01bet2-mbs2v39_0", "v1.r38p1-01bet0-mbs2v41_0"] {
+            let p = probe("Mali-G76", driver, 16);
+            assert_eq!(android_render_profile(Some(&p)).0, RenderProfile::LegacyGles, "{driver}");
+        }
+        // No Vulkan adapter at all also falls back, never panics.
+        assert_eq!(android_render_profile(None).0, RenderProfile::LegacyGles);
+    }
+
+    #[test]
+    fn modern_phones_keep_vulkan() {
+        // S25 Ultra class Adreno, Valhall Mali, current Mali driver.
+        for (name, driver) in [
+            ("Adreno (TM) 830", "Qualcomm"),
+            ("Adreno (TM) 740", "Qualcomm"),
+            ("Mali-G68", "v1.r44p1-01eac0"),
+            ("Mali-G710", "v1.r48p0-01eac0"),
+            ("Mali-G76", "v1.r48p0-01eac0"),
+        ] {
+            let p = probe(name, driver, 16);
+            assert_eq!(android_render_profile(Some(&p)).0, RenderProfile::Standard, "{name}");
+        }
+        // Old Adreno / storage-buffer-starved adapters go legacy.
+        assert_eq!(
+            android_render_profile(Some(&probe("Adreno (TM) 640", "Qualcomm", 16))).0,
+            RenderProfile::LegacyGles
+        );
+        assert_eq!(
+            android_render_profile(Some(&probe("Some GPU", "", 4))).0,
+            RenderProfile::LegacyGles
+        );
+    }
+
+    #[test]
+    fn legacy_limits_fit_s10_plus_panel() {
+        let p = probe("Mali-G76", "v1.r38p1", 16);
+        let limits = legacy_gles_limits(Some(&p));
+        // 3040x1440 panel and 2280x1080 (0.75x) render target fit.
+        assert!(limits.max_texture_dimension_2d >= 3040);
+        // Downlevel PBR path: no storage buffers / compute, the
+        // uniform-buffer profile the WebGL2 build exercises.
+        assert_eq!(limits.max_storage_buffers_per_shader_stage, 0);
+        assert_eq!(limits.max_compute_workgroup_storage_size, 0);
+        assert_eq!(legacy_gles_limits(None).max_texture_dimension_2d, 4096);
     }
 }

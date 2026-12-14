@@ -39,9 +39,11 @@ echo "==> compile immersive-fullscreen activity (javac + d8)"
 # (transient swipe-to-reveal); everything else stays native.
 mkdir -p "$STAGE/classes"
 javac -source 17 -target 17 -cp "$ANDROID_JAR" -d "$STAGE/classes" \
-  android/java/com/easternkite/gripzero/GripZeroActivity.java
+  android/java/com/easternkite/gripzero/GripZeroActivity.java \
+  android/java/com/easternkite/gripzero/GripZeroLauncherActivity.java
 "$BT/d8" --lib "$ANDROID_JAR" --output "$STAGE" \
-  "$STAGE/classes/com/easternkite/gripzero/GripZeroActivity.class"
+  "$STAGE/classes/com/easternkite/gripzero/GripZeroActivity.class" \
+  "$STAGE/classes/com/easternkite/gripzero/GripZeroLauncherActivity.class"
 
 echo "==> add native lib + assets"
 mkdir -p "$STAGE/lib/arm64-v8a" "$STAGE/assets"

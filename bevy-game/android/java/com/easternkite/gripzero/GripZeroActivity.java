@@ -1,6 +1,8 @@
 package com.easternkite.gripzero;
 
 import android.app.NativeActivity;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -17,6 +19,10 @@ public class GripZeroActivity extends NativeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Black window from the first frame: the native renderer
+        // needs a moment to bring up its surface, and a white
+        // flash reads as a hang on old phones.
+        getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
         super.onCreate(savedInstanceState);
         applyImmersiveMode();
     }

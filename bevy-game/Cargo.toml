@@ -1,6 +1,6 @@
 [package]
 name = "grip_zero_bevy"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 publish = false
 description = "GRIP ZERO Bevy runtime: PBR 3D scene + 4-wheel vehicle dynamics (desktop/web/Android/iOS)"
@@ -24,6 +24,16 @@ bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui", "
 
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { version = "0.20.1", default-features = false, features = ["android-native-activity"] }
+# v0.3.4 old-phone compatibility: Bevy/wgpu does not compile the
+# GLES backend in by default (bevy_render only enables
+# vulkan/dx12/metal), so Android was Vulkan-only with no fallback.
+# Enabling `gles` lets old GPUs (Galaxy S10+ Mali-G76 class) run
+# the same downlevel profile the WebGL2 build already exercises.
+bevy_render = { version = "0.20.1", features = ["gles"] }
+# Direct wgpu only for the pre-flight adapter probe in main.rs
+# (enumerate the Vulkan adapter, decide Vulkan vs GLES before
+# Bevy creates its device). Same major as bevy_render's wgpu.
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "gles"] }
 
 [profile.dev]
 opt-level = 1

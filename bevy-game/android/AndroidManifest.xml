@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.easternkite.gripzero"
-    android:versionCode="9"
-    android:versionName="0.3.3">
+    android:versionCode="10"
+    android:versionName="0.3.4">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <!-- Vulkan is preferred on modern phones but NOT required:
+         v0.3.4 falls back to GLES 3.0 on old GPUs (e.g. Galaxy
+         S10+ Mali-G76, Vulkan 1.1) whose Vulkan drivers cannot
+         run the Bevy/wgpu PBR pipeline. -->
+    <uses-feature android:name="android.hardware.vulkan.version" android:required="false" />
 
     <application
         android:label="GRIP ZERO"
@@ -13,16 +18,22 @@
         android:hasCode="true"
         android:extractNativeLibs="true">
         <activity
-            android:name="com.easternkite.gripzero.GripZeroActivity"
+            android:name="com.easternkite.gripzero.GripZeroLauncherActivity"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:screenOrientation="sensorLandscape"
-            android:configChanges="orientation|keyboardHidden|screenSize"
             android:exported="true">
-            <meta-data android:name="android.app.lib_name" android:value="grip_zero_bevy" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+        <activity
+            android:name="com.easternkite.gripzero.GripZeroActivity"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|keyboardHidden|screenSize"
+            android:exported="false">
+            <meta-data android:name="android.app.lib_name" android:value="grip_zero_bevy" />
         </activity>
     </application>
 </manifest>
