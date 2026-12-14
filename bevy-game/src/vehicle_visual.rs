@@ -1437,9 +1437,31 @@ pub fn spawn_cabin(
 
             // Two-tier dash: sloped soft-touch pad (front edge low),
             // recessed face, knee bolster, floor.
-            cbox_rot(parent, meshes, 
-                Vec3::new(0.36, 0.06, half_w * 2.0 - 0.04),
-                Vec3::new(dash_x + 0.04, dash_y, 0.0),
+            // Dash pad in segments with an open cluster bay in front
+            // of the driver: a full-width pad occludes the recessed
+            // dials from the eye point.
+            let bay_half = cluster_w * 0.62;
+            for (z0, z1) in [
+                (-half_w + 0.02, driver_z - bay_half),
+                (driver_z + bay_half, half_w - 0.02),
+            ] {
+                if z1 - z0 > 0.05 {
+                    cbox_rot(
+                        parent,
+                        meshes,
+                        Vec3::new(0.36, 0.06, z1 - z0),
+                        Vec3::new(dash_x + 0.04, dash_y, (z0 + z1) * 0.5),
+                        -0.05,
+                        mats.leather.clone(),
+                    );
+                }
+            }
+            // Bay floor: front strip only, under the cowl brow.
+            cbox_rot(
+                parent,
+                meshes,
+                Vec3::new(0.18, 0.05, bay_half * 2.0),
+                Vec3::new(dash_x + 0.13, dash_y - 0.01, driver_z),
                 -0.05,
                 mats.leather.clone(),
             );
