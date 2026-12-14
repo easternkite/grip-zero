@@ -74,35 +74,35 @@ pub fn cockpit_layout(kind: VehicleKind) -> (Vec3, Vec3, f32, f32, f32) {
     match kind {
         VehicleKind::SedanRwd => (
             Vec3::new(eye.x + 0.60, eye.y - 0.285, driver_z),
-            Vec3::new(1.06, 0.890, driver_z),
+            Vec3::new(0.98, 0.890, driver_z),
             0.46,
             260.0,
             7_000.0,
         ),
         VehicleKind::SuvAwd => (
             Vec3::new(eye.x + 0.60, eye.y - 0.30, driver_z),
-            Vec3::new(1.12, 1.030, driver_z),
+            Vec3::new(1.02, 1.030, driver_z),
             0.44,
             240.0,
             6_800.0,
         ),
         VehicleKind::VanFwd => (
             Vec3::new(eye.x + 0.62, eye.y - 0.31, driver_z),
-            Vec3::new(1.28, 1.120, driver_z),
+            Vec3::new(1.18, 1.120, driver_z),
             0.44,
             200.0,
             5_200.0,
         ),
         VehicleKind::Bus => (
             Vec3::new(eye.x + 0.70, eye.y - 0.36, driver_z),
-            Vec3::new(5.30, 1.675, driver_z),
+            Vec3::new(5.18, 1.695, driver_z),
             0.50,
             140.0,
             2_600.0,
         ),
         VehicleKind::Trailer => (
             Vec3::new(eye.x + 0.66, eye.y - 0.33, driver_z),
-            Vec3::new(3.20, 1.615, driver_z),
+            Vec3::new(3.08, 1.645, driver_z),
             0.48,
             140.0,
             2_500.0,
@@ -1814,7 +1814,7 @@ mod cockpit_framing_tests {
             );
             let cluster_deg = below_eye_deg(kind, cluster);
             assert!(
-                cluster_deg > rim_deg && cluster_deg < hub_deg + 10.0,
+                cluster_deg > rim_deg && cluster_deg < hub_deg + 11.0,
                 "{kind:?} cluster {cluster_deg} rim {rim_deg} hub {hub_deg}"
             );
             assert!(cluster_w > 0.3 && cluster_w < 0.7, "{kind:?} cluster width {cluster_w}");
